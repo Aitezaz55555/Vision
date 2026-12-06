@@ -89,7 +89,13 @@ def match_deterministic_intent(user_text: str, context: ConversationContext) -> 
             return "confirm_action", {"proceed": False}
 
     # 2. Complete Assistant Exit
-    if re.search(r"\b(?:(?:stop|exit|quit|terminate|band karo)\s+vision|goodbye vision|vision goodbye)\b", raw, re.I):
+    if re.search(
+        r"\b(?:(?:stop|exit|quit|shut\s*down|terminate|close|band(?:\s+karo)?)\s+vision|"
+        r"vision\s+(?:stop|exit|quit|shut\s*down|terminate|close)|"
+        r"goodbye vision|vision goodbye)\b",
+        raw,
+        re.I,
+    ):
         return "stop", {}
 
     # 3. Immediate Speech Interruption & Barge-in

@@ -1,1 +1,1 @@
-{"state": "activating", "hud_status": "IDLE", "mic_state": "MIC INITIALIZING", "tts_state": "", "text": "", "result": "", "error": "", "tts_error": "", "request_id": "", "timestamp": 1796571377.3363123}
+{"state": "interrupted", "hud_status": "IDLE", "mic_state": "INTERRUPTED", "tts_state": "SPEECH INTERRUPTED", "text": "", "result": "", "error": "", "tts_error": "", "request_id": "test_stop_vision", "timestamp": 1796571835.6097617}

@@ -569,6 +569,10 @@ def shutdown_app():
     except Exception:
         pass
     close_interface()
+    try:
+        release_instance_lock()
+    except Exception:
+        pass
     threading.Timer(0.5, os._exit, args=(0,)).start()
 
 
@@ -2136,7 +2140,8 @@ def execute_intent(intent, args, original_command):
         reply = "Shutting down. Goodbye Sir"
         speak(reply)
         save_conversation(original_command, reply)
-        raise SystemExit
+        shutdown_app()
+        return reply
 
     return reply
 
