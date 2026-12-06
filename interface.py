@@ -925,6 +925,8 @@ _QUERY_SEQ = 0
 _INPUT_STATE = {
     "active": False,
     "text": "",
+    "select_all": False,
+    "clip_feedback": ("", 0.0),
     "cursor_visible": True,
     "last_blink": 0.0,
     "send_hover": False,
@@ -940,6 +942,81 @@ _INPUT_STATE = {
     "last_recorded_reply": "",
     "last_recorded_req_id": "",
 }
+
+
+def _clipboard_get() -> str:
+    """Read UTF-8 text from the Windows clipboard safely."""
+    if sys.platform == "win32":
+        try:
+            import win32clipboard
+            import win32con
+            win32clipboard.OpenClipboard()
+            try:
+                if win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT):
+                    data = win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT)
+                    return str(data or "")
+            finally:
+                win32clipboard.CloseClipboard()
+        except Exception:
+            pass
+    try:
+        import tkinter as tk
+        r = tk.Tk()
+        r.withdraw()
+        txt = r.clipboard_get()
+        r.destroy()
+        return str(txt or "")
+    except Exception:
+        return ""
+
+
+def _clipboard_set(text: str) -> bool:
+    """Write UTF-8 text to the Windows clipboard safely."""
+    if text is None:
+        return False
+    s = str(text)
+    if sys.platform == "win32":
+        try:
+            import win32clipboard
+            import win32con
+            win32clipboard.OpenClipboard()
+            try:
+                win32clipboard.EmptyClipboard()
+                win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, s)
+            finally:
+                win32clipboard.CloseClipboard()
+            return True
+        except Exception:
+            pass
+    try:
+        import tkinter as tk
+        r = tk.Tk()
+        r.withdraw()
+        r.clipboard_clear()
+        r.clipboard_append(s)
+        r.update()
+        r.destroy()
+        return True
+    except Exception:
+        return False
+
+
+def _paste_into_input() -> bool:
+    """Paste clipboard text into the HUD input bar cleanly."""
+    clip = _clipboard_get()
+    if not clip:
+        return False
+    cleaned = clip.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = "".join(ch for ch in cleaned if ch == "\n" or (32 <= ord(ch) <= 126))
+    if not cleaned:
+        return False
+    if _INPUT_STATE.get("select_all"):
+        _INPUT_STATE["text"] = cleaned
+        _INPUT_STATE["select_all"] = False
+    else:
+        _INPUT_STATE["text"] += cleaned
+    _INPUT_STATE["clip_feedback"] = ("PASTED", time.time())
+    return True
 
 
 def _atomic_write_json(path: str, payload: dict):
@@ -1278,8 +1355,12 @@ def draw_holographic_input_bar(img, W, H, K, now):
             bx = eq_x + int(bar_idx * 5 * K)
             cv2.line(img, (bx, eq_y_mid - bar_amp), (bx, eq_y_mid + bar_amp), col(C_BRIGHT, 0.9), 1, cv2.LINE_AA)
 
-    # Right side of status rail: Protocol / Shortcuts
-    hints = "SHIFT+ENTER: NEWLINE  |  ENTER: SEND  |  ESC: BLUR"
+    # Right side of status rail: Protocol / Shortcuts + Clipboard Feedback
+    fb_lbl, fb_t = _INPUT_STATE.get("clip_feedback", ("", 0.0))
+    if fb_lbl and (now - fb_t) < 1.4:
+        hints = f"[{fb_lbl}]  |  CTRL+C/V: COPY/PASTE  |  ENTER: SEND"
+    else:
+        hints = "CTRL+C/V: COPY/PASTE  |  SHIFT+ENTER: NEWLINE  |  ENTER: SEND"
     hint_fs = 0.30 * K
     ht_w, _ = cv2.getTextSize(hints, cv2.FONT_HERSHEY_SIMPLEX, hint_fs, 1)[0]
     cv2.putText(img, hints, (x0 + bar_w - ht_w - int(6 * K), y0 - int(5 * K)),
@@ -1293,7 +1374,7 @@ def draw_holographic_input_bar(img, W, H, K, now):
     slot_r = int(6 * K)
 
     slot_overlay = img.copy()
-    slot_bg = (10, 14, 22) if not _INPUT_STATE["active"] else (14, 18, 30)
+    slot_bg = (10, 14, 22) if not _INPUT_STATE["active"] else ((28, 42, 68) if _INPUT_STATE.get("select_all") else (14, 18, 30))
     draw_rounded_rect(slot_overlay, slot_x1, slot_y1, slot_x2, slot_y2, slot_bg, slot_r, -1)
     cv2.addWeighted(slot_overlay, 0.85, img, 0.15, 0, img)
 
@@ -1451,12 +1532,20 @@ def on_mouse(ev, x, y, flags, _):
         _INPUT_STATE["stop_hover"] = (stx <= x <= stx + stw and sty <= y <= sty + sth)
         _INPUT_STATE["talk_hover"] = (tkx <= x <= tkx + tkw and tky <= y <= tky + tkh)
 
+        if ev == cv2.EVENT_RBUTTONDOWN:
+            if bx <= x <= bx + bw and by <= y <= by + bh:
+                _INPUT_STATE["active"] = True
+                _paste_into_input()
+                return
+
         if ev == cv2.EVENT_LBUTTONDOWN:
             if _INPUT_STATE["send_hover"]:
                 submit_text_input(_INPUT_STATE["text"])
+                _INPUT_STATE["select_all"] = False
                 return
             elif _INPUT_STATE["clear_hover"]:
                 _INPUT_STATE["text"] = ""
+                _INPUT_STATE["select_all"] = False
                 return
             elif _INPUT_STATE["stop_hover"]:
                 try:
@@ -1678,7 +1767,25 @@ def main():
         sync_render_size()
 
         if _INPUT_STATE["active"]:
-            if k == 13:  # Enter
+            if k == 1:  # Ctrl+A -> Select all
+                _INPUT_STATE["select_all"] = bool(_INPUT_STATE["text"])
+            elif k == 3:  # Ctrl+C -> Copy input text (or latest VISION reply if input empty)
+                src_txt = _INPUT_STATE["text"]
+                if not src_txt:
+                    for role, msg_txt, _ in reversed(_INPUT_STATE["chat_history"]):
+                        if role == "VISION" and msg_txt:
+                            src_txt = msg_txt
+                            break
+                if src_txt and _clipboard_set(src_txt):
+                    _INPUT_STATE["clip_feedback"] = ("COPIED", time.time())
+            elif k == 24:  # Ctrl+X -> Cut input text
+                if _INPUT_STATE["text"] and _clipboard_set(_INPUT_STATE["text"]):
+                    _INPUT_STATE["text"] = ""
+                    _INPUT_STATE["select_all"] = False
+                    _INPUT_STATE["clip_feedback"] = ("CUT", time.time())
+            elif k == 22:  # Ctrl+V -> Paste from clipboard
+                _paste_into_input()
+            elif k == 13:  # Enter
                 is_shift = False
                 if sys.platform == "win32":
                     try:
@@ -1687,15 +1794,29 @@ def main():
                     except Exception:
                         pass
                 if is_shift:
-                    _INPUT_STATE["text"] += "\n"
+                    if _INPUT_STATE.get("select_all"):
+                        _INPUT_STATE["text"] = "\n"
+                        _INPUT_STATE["select_all"] = False
+                    else:
+                        _INPUT_STATE["text"] += "\n"
                 else:
                     submit_text_input(_INPUT_STATE["text"])
-            elif k == 8:   # Backspace -> Delete character
-                _INPUT_STATE["text"] = _INPUT_STATE["text"][:-1]
+                    _INPUT_STATE["select_all"] = False
+            elif k == 8:   # Backspace -> Delete character (or all if Ctrl+A selected)
+                if _INPUT_STATE.get("select_all"):
+                    _INPUT_STATE["text"] = ""
+                    _INPUT_STATE["select_all"] = False
+                else:
+                    _INPUT_STATE["text"] = _INPUT_STATE["text"][:-1]
             elif k == 27:  # Esc -> Deactivate input bar
                 _INPUT_STATE["active"] = False
+                _INPUT_STATE["select_all"] = False
             elif 32 <= k <= 126:  # Printable ASCII characters
-                _INPUT_STATE["text"] += chr(k)
+                if _INPUT_STATE.get("select_all"):
+                    _INPUT_STATE["text"] = chr(k)
+                    _INPUT_STATE["select_all"] = False
+                else:
+                    _INPUT_STATE["text"] += chr(k)
         else:
             if k == ord("/"):
                 _INPUT_STATE["active"] = True

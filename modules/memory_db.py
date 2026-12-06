@@ -399,7 +399,7 @@ def retrieve_relevant_memories(query: str, limit: int = 6, db_path: Optional[str
         return []
 
     tokens = [
-        t for t in re.findall(r"[a-z0-9_]+", (query or "").lower())
+        t for t in re.findall(r"[a-z0-9]+", (query or "").lower())
         if len(t) >= 2 and t not in _STOPWORDS
     ]
     q_lower = (query or "").lower()
@@ -411,8 +411,10 @@ def retrieve_relevant_memories(query: str, limit: int = 6, db_path: Optional[str
         category_boosts.add("preference")
     if any(w in q_lower for w in ("learn", "study", "studying", "course", "topic")):
         category_boosts.add("learning")
-    if any(w in q_lower for w in ("name", "who am i", "call me")):
+    if any(w in q_lower for w in ("name", "who am i", "call me", "birthday", "city", "hometown", "age")):
         category_boosts.add("personal")
+    if any(w in q_lower for w in ("father", "dad", "mother", "mom", "brother", "sister", "family", "wife", "husband", "son", "daughter")):
+        category_boosts.add("family")
 
     scored: List[Tuple[float, Dict[str, Any]]] = []
     for m in all_mems:

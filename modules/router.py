@@ -259,7 +259,28 @@ def match_deterministic_intent(user_text: str, context: ConversationContext) -> 
     if re.search(r"\b(?:what is my name|who am i|what did i tell you about my name|do you know my name|tell me my name)\b", cmd, re.I):
         return "get_name", {}
 
-    # Recall questions about stored preferences, project, or details
+    # Recall questions about stored preferences, family, personal details, or project
+    m_rel_q = re.search(
+        r"\b(?:what(?:'s|\s+is)|who(?:'s|\s+is)|tell me|do you know|do you remember)\s+(?:my\s+)?"
+        r"(father|dad|mother|mom|brother|sister|wife|husband|son|daughter|friend|best\s+friend|uncle|aunt|grandfather|grandmother|pet)"
+        r"(?:'s|s)?(?:\s+name)?\b",
+        cmd,
+        re.I,
+    )
+    if m_rel_q:
+        rel_map = {"dad": "father", "mom": "mother"}
+        rel = rel_map.get(m_rel_q.group(1).lower(), m_rel_q.group(1).lower())
+        return "recall_memory", {"query": f"{rel} name"}
+
+    m_personal_q = re.search(
+        r"\b(?:what(?:'s|\s+is)|when(?:'s|\s+is)|where(?:'s|\s+is))\s+my\s+"
+        r"(birthday|birth\s+date|age|city|hometown|college|university|school|job|profession|occupation|hobby|favorite\s+[a-z]+|favourite\s+[a-z]+)\b",
+        cmd,
+        re.I,
+    )
+    if m_personal_q:
+        return "recall_memory", {"query": m_personal_q.group(1).strip().lower()}
+
     m_recall_q = re.search(
         r"^(?:what|which)\s+(?:(explanation\s+style|programming\s+language|coding\s+language|language|preference|preferences|python\s+version|project)\s+(?:do\s+i\s+(?:prefer|use)|am\s+i\s+(?:using|working\s+on))|(?:are\s+we\s+(?:currently\s+)?(?:developing|building|working\s+on))|(?:project\s+am\s+i\s+working\s+on))\b",
         cmd,
@@ -268,6 +289,46 @@ def match_deterministic_intent(user_text: str, context: ConversationContext) -> 
     if m_recall_q:
         q_topic = (m_recall_q.group(1) or "project").strip().lower()
         return "recall_memory", {"query": q_topic}
+
+    # Family member & personal profile storage / update (e.g. "My father's name is Ahmed", "Remember my mother's name is Sara")
+    if not raw.strip().endswith("?"):
+        m_rel_save = re.search(
+            r"\b(?:remember(?:\s+that)?\s+|save(?:\s+that)?\s+)?(?:my\s+)"
+            r"(father|dad|mother|mom|brother|sister|wife|husband|son|daughter|friend|best\s+friend|uncle|aunt|grandfather|grandmother|pet)"
+            r"(?:'s|s)?\s+name\s+(?:is|as)\s+([a-zA-Z][a-zA-Z\s\.\-]{0,50})\b",
+            raw,
+            re.I,
+        )
+        if m_rel_save:
+            rel_map = {"dad": "father", "mom": "mother"}
+            rel = rel_map.get(m_rel_save.group(1).lower(), m_rel_save.group(1).lower().replace(" ", "_"))
+            val = m_rel_save.group(2).strip(" .!")
+            return "save_memory_structured", {"category": "family", "key": f"{rel}_name", "value": val, "reason": "explicit"}
+
+        m_rel_upd = re.search(
+            r"\b(?:change|update|correct)\s+my\s+"
+            r"(father|dad|mother|mom|brother|sister|wife|husband|son|daughter|friend|best\s+friend|uncle|aunt|grandfather|grandmother|pet)"
+            r"(?:'s|s)?\s+name\s+to\s+([a-zA-Z][a-zA-Z\s\.\-]{0,50})\b",
+            raw,
+            re.I,
+        )
+        if m_rel_upd:
+            rel_map = {"dad": "father", "mom": "mother"}
+            rel = rel_map.get(m_rel_upd.group(1).lower(), m_rel_upd.group(1).lower().replace(" ", "_"))
+            val = m_rel_upd.group(2).strip(" .!")
+            return "update_memory", {"category": "family", "key": f"{rel}_name", "value": val, "reason": "update"}
+
+        m_personal_save = re.search(
+            r"\b(?:remember(?:\s+that)?\s+|save(?:\s+that)?\s+)?my\s+"
+            r"(birthday|birth\s+date|age|city|hometown|college|university|school|job|profession|occupation|hobby|favorite\s+[a-z]+|favourite\s+[a-z]+)"
+            r"\s+is\s+(.+)\b",
+            raw,
+            re.I,
+        )
+        if m_personal_save:
+            k_norm = m_personal_save.group(1).strip().lower().replace(" ", "_")
+            val = m_personal_save.group(2).strip(" .!")
+            return "save_memory_structured", {"category": "personal", "key": k_norm, "value": val, "reason": "explicit"}
 
     m_name = re.search(r"\b(?:remember that my name is|actually,? my (?:preferred )?name is|my name is|call me|change (?:my )?(?:preferred )?name to|update (?:my )?(?:preferred )?name to|set (?:my )?(?:preferred )?name to)\s+([a-zA-Z]+)\b", raw, re.I)
     if m_name:
