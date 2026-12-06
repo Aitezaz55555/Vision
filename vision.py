@@ -2,6 +2,7 @@ import asyncio
 import json
 import math
 import os
+import queue
 import re
 import shutil
 import struct
@@ -18,17 +19,37 @@ from typing import Optional, Dict, Any, Tuple, List
 if sys.platform == "win32":
     try:
         import ctypes
+        from ctypes import wintypes
         # Suppress OS-level Bad Image and Critical Error modal dialogs so Python handles them cleanly
         flags = 0x0001 | 0x0002 | 0x8000
         ctypes.windll.kernel32.SetErrorMode(flags)
         try:
-            ctypes.windll.kernel32.SetThreadErrorMode(flags, None)
+            ctypes.windll.kernel32.SetThreadErrorMode.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+            ctypes.windll.kernel32.SetThreadErrorMode.restype = wintypes.BOOL
+            old_m = wintypes.DWORD()
+            ctypes.windll.kernel32.SetThreadErrorMode(flags, ctypes.byref(old_m))
+        except Exception:
+            pass
+        # NT-level hard error suppression (ProcessDefaultHardErrorMode = 12)
+        try:
+            fn = ctypes.windll.ntdll.NtSetInformationProcess
+            fn.argtypes = [wintypes.HANDLE, wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG]
+            fn.restype = wintypes.LONG
+            h = ctypes.windll.kernel32.GetCurrentProcess()
+            m = wintypes.ULONG(flags)
+            fn(h, 12, ctypes.byref(m), ctypes.sizeof(m))
         except Exception:
             pass
     except Exception:
         pass
 
 os.environ.setdefault("MPLCONFIGDIR", os.path.join(tempfile.gettempdir(), "matplotlib"))
+
+# Ensure pythonw.exe (windowless launch) never fails on None stdout/stderr
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 import pyaudio
 import speech_recognition as sr
@@ -48,7 +69,7 @@ from modules import (
     add_reminder, list_reminders, cancel_all_reminders, start_reminder_scheduler,
     StreamingTTSManager, split_stream_into_sentences, clean_text_for_speech,
     detect_conversation_mode, build_system_prompt, prepare_chat_messages, stream_ollama_tokens,
-    transcribe_audio, init_whisper_async, is_whisper_ready, configure_audio_recognizer,
+    transcribe_audio, init_whisper_async, is_whisper_ready, configure_audio_recognizer, PersistentMicrophone,
     save_memory as db_save_memory, get_memory as db_get_memory, search_memories as db_search_memories,
     list_all_memories as db_list_all_memories, delete_memory as db_delete_memory,
     append_conversation_turn as db_append_turn, build_memory_context_prompt as db_build_prompt,
@@ -56,6 +77,14 @@ from modules import (
     prepare_whatsapp_message, execute_whatsapp_message, prepare_whatsapp_call, execute_whatsapp_call,
     open_whatsapp_chat
 )
+from modules.memory_db import (
+    save_memory_detailed as db_save_memory_detailed,
+    retrieve_relevant_memories as db_retrieve_relevant,
+    clear_all_memories as db_clear_all_memories,
+)
+from modules.audio_manager import AudioInputManager, is_wake_phrase
+from modules.web_research import research_and_answer
+from modules.diagnostics import setup_logging, validate_dependencies
 
 # Global short-term conversation context
 context = ConversationContext()
@@ -202,7 +231,7 @@ WAKE_PHRASES = ["hey vision", "hey visions", "a vision", "hey vishon", "hey vizh
 conversation_mode = False
 initial_clap_activation_done = False
 clap_trigger_event = threading.Event()
-audio_lock = threading.Lock()
+audio_lock = threading.RLock()
 audio_failure_count = 0
 last_calibration_time = 0
 interface_proc = None
@@ -223,30 +252,122 @@ def pick_voice():
 VOICE = pick_voice()
 
 
-def set_vision_state(state: str, text: str = "", result: str = ""):
-    """Updates atomic visual state JSON and text files for the interface."""
-    state_obj = {
-        "state": state,
-        "text": text,
-        "result": result,
-        "timestamp": time.time(),
-    }
-    # Write JSON
-    for p in (STATE_JSON_FILE, FALLBACK_STATE_JSON):
-        try:
-            with open(p, "w", encoding="utf-8") as f:
-                json.dump(state_obj, f)
-        except Exception:
-            pass
+current_vision_state = "standby"
 
-    # Write text for backward compatibility
-    simple_txt = "speaking" if state == "speaking" else "idle"
-    for p in (STATE_FILE, FALLBACK_STATE_FILE):
-        try:
-            with open(p, "w", encoding="utf-8") as f:
-                f.write(simple_txt)
-        except Exception:
-            pass
+
+def get_vision_state() -> str:
+    """Returns the current high-level vision operational state."""
+    global current_vision_state
+    return current_vision_state
+
+
+_state_lock = threading.Lock()
+_last_state_result = ""
+_last_request_id = ""
+
+
+def _atomic_write_json(path: str, data: dict):
+    """Atomically write JSON via temp file + os.replace so readers never see partial files."""
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+        f.flush()
+    os.replace(tmp_path, path)
+
+
+def set_vision_state(state: str, text: str = "", result: str = "", mic_state: str = "",
+                     error: str = "", request_id: str = "", tts_error: str = "",
+                     hud_status: str = "", tts_state: str = "", preserve_result: bool = False):
+    """Updates atomic visual state JSON and text files for the interface."""
+    global current_vision_state, _last_state_result, _last_request_id
+    with _state_lock:
+        current_vision_state = state
+
+        if preserve_result:
+            if not result:
+                result = _last_state_result
+            if not request_id:
+                request_id = _last_request_id
+        else:
+            if result:
+                _last_state_result = result
+            elif state in ("processing", "generating", "thinking"):
+                _last_state_result = ""
+            if request_id:
+                _last_request_id = request_id
+
+        resolved_mic = mic_state
+        if not resolved_mic:
+            if state == "speaking":
+                resolved_mic = "SPEAKING"
+            elif state == "listening":
+                resolved_mic = "MIC ACTIVE"
+            elif state == "speech_detected":
+                resolved_mic = "SPEECH DETECTED"
+            elif state == "transcribing":
+                resolved_mic = "TRANSCRIBING"
+            elif state == "transcription_complete":
+                resolved_mic = "TRANSCRIPTION COMPLETE"
+            elif state in ("processing", "thinking", "generating"):
+                resolved_mic = "TEMPORARILY PAUSED"
+            elif state == "interrupted":
+                resolved_mic = "INTERRUPTED"
+            elif state == "activating":
+                resolved_mic = "MIC INITIALIZING"
+            elif state == "monitoring":
+                resolved_mic = "CLAP DETECTION ACTIVE"
+            elif state in ("error", "mic_error"):
+                resolved_mic = "MIC ERROR" if state == "mic_error" else "ERROR"
+            elif state == "returning_to_listening":
+                resolved_mic = "RETURNING_TO_LISTENING"
+            elif conversation_mode:
+                resolved_mic = "MIC ACTIVE"
+            else:
+                resolved_mic = "MIC STANDBY"
+
+        resolved_hud = hud_status
+        if not resolved_hud:
+            if state in ("processing", "thinking", "understanding"):
+                resolved_hud = "PROCESSING"
+            elif state == "generating":
+                resolved_hud = "GENERATING RESPONSE"
+            elif state in ("response_ready", "executing"):
+                resolved_hud = "RESPONSE READY"
+            elif state == "error":
+                resolved_hud = "ERROR"
+            else:
+                resolved_hud = "IDLE"
+
+        state_obj = {
+            "state": state,
+            "hud_status": resolved_hud,
+            "mic_state": resolved_mic,
+            "tts_state": tts_state,
+            "text": text,
+            "result": result,
+            "error": error,
+            "tts_error": tts_error,
+            "request_id": request_id,
+            "timestamp": time.time(),
+        }
+        # Atomic JSON write
+        for p in (STATE_JSON_FILE, FALLBACK_STATE_JSON):
+            try:
+                _atomic_write_json(p, state_obj)
+            except Exception as e:
+                print(f"[State Write Error] {p}: {e}")
+
+        # Write text for backward compatibility
+        simple_txt = "speaking" if state == "speaking" else "idle"
+        for p in (STATE_FILE, FALLBACK_STATE_FILE):
+            try:
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write(simple_txt)
+            except Exception:
+                pass
 
 
 def set_speaking(flag):
@@ -258,14 +379,14 @@ set_speaking(False)
 
 # ==================== SPEECH RECOGNIZER ==================== #
 def get_microphone():
-    """Return sr.Microphone with configured device_index if specified in config, else default."""
+    """Return PersistentMicrophone with configured device_index if specified in config, else default."""
     cfg_idx = CONFIG.get("microphone_device_index", None)
     if cfg_idx is not None and isinstance(cfg_idx, int):
         try:
-            return sr.Microphone(device_index=cfg_idx)
+            return PersistentMicrophone(device_index=cfg_idx)
         except Exception:
             pass
-    return sr.Microphone()
+    return PersistentMicrophone()
 
 
 def create_recognizer():
@@ -282,13 +403,10 @@ def calibrate_microphone_once(force=False):
         return
     try:
         print("Calibrating microphone for ambient noise...")
-        with audio_lock:
-            with get_microphone() as source:
-                recognizer.adjust_for_ambient_noise(source, duration=0.8)
-        # Apply realistic headroom based on true room noise floor
-        recognizer.energy_threshold = max(80, int(recognizer.energy_threshold * 1.35))
-        last_calibration_time = time.time()
-        print(f"Microphone calibrated (energy threshold {int(recognizer.energy_threshold)})")
+        if audio_manager.calibrate(duration=0.8, force=force):
+            recognizer.energy_threshold = audio_manager.recognizer.energy_threshold
+            last_calibration_time = audio_manager._last_calibration_time or time.time()
+            print(f"Microphone calibrated (energy threshold {int(audio_manager.recognizer.energy_threshold)})")
     except Exception as e:
         print(f"Microphone calibration notice: {e}")
 
@@ -296,6 +414,7 @@ def calibrate_microphone_once(force=False):
 def reset_audio_pipeline(reason="audio recovery"):
     global recognizer, audio_failure_count
     print(f"[Audio] Resetting recognizer: {reason}")
+    audio_manager.reset_recognizer()
     recognizer = create_recognizer()
     audio_failure_count = 0
 
@@ -308,42 +427,44 @@ def note_audio_failure(reason):
         reset_audio_pipeline(reason)
 
 
+def on_wake_word_detected(phrase: str = ""):
+    """Fired when unified standby monitor recognizes a wake phrase ('Hey Vision', etc.)."""
+    print(f"\n[Voice Activation] Wake phrase recognized: '{phrase}'")
+    set_vision_state("wake_word_detected", mic_state="WAKE-WORD LISTENING")
+    play_activation_chime()
+    activation_trigger_event.set()
+
+
+audio_manager = AudioInputManager(
+    config=CONFIG,
+    audio_lock=audio_lock,
+    state_callback=set_vision_state,
+    on_double_clap=lambda: on_double_clap_detected(),
+    on_wake_word=on_wake_word_detected,
+)
+
+
 def safe_listen(timeout=6, phrase_time=10, mode="command", active_source=None):
     """
-    Listens for speech with high sensitivity, persistent streaming, and multi-engine transcription:
-    1. Local offline faster-whisper (fast, robust against Indian English accents & variable speaking speeds).
-    2. Online Google Speech cascade (en-IN -> en-US -> en-GB).
-    3. Windows SAPI speech fallback.
+    Listens for speech using the single-owner AudioInputManager and transcribes via STT.
+    Reports truthful microphone and transcription states without silent failures.
     """
-    try:
-        if active_source is not None:
-            audio = recognizer.listen(active_source, timeout=max(1, int(timeout)),
-                                      phrase_time_limit=max(1, int(phrase_time)))
-        else:
-            with audio_lock:
-                with get_microphone() as source:
-                    audio = recognizer.listen(source, timeout=max(1, int(timeout)),
-                                              phrase_time_limit=max(1, int(phrase_time)))
+    res = audio_manager.capture_and_transcribe(timeout=timeout, phrase_time=phrase_time, mode=mode)
+    if res.get("ok"):
+        global audio_failure_count
+        audio_failure_count = 0
+        text = res["text"]
+        print(f"Heard ({mode} via {res.get('engine', 'unknown')}): {text}")
+        if mode != "wake":
+            set_vision_state("processing", text=text, mic_state="TEMPORARILY PAUSED")
+        return text
 
-        set_vision_state("processing")
-        text, engine = transcribe_audio(recognizer, audio, prefer_local=True)
-
-        if text:
-            global audio_failure_count
-            audio_failure_count = 0
-            print(f"Heard ({mode} via {engine}): {text}")
-            return text
-        else:
-            note_audio_failure("speech was not understood")
-            return ""
-    except sr.WaitTimeoutError:
-        return ""
-    except sr.RequestError as e:
-        note_audio_failure(f"recognition service error: {e}")
-    except OSError as e:
-        note_audio_failure(f"microphone error: {e}")
-    except Exception as e:
-        note_audio_failure(f"unexpected listen error: {e}")
+    status = res.get("status", "")
+    err = res.get("error", "")
+    if status in ("mic_error", "network_error", "model_unavailable", "error") and mode != "wake":
+        note_audio_failure(err or status)
+        if status == "mic_error":
+            set_vision_state("mic_error", mic_state="MIC ERROR", error=err)
     return ""
 
 
@@ -439,6 +560,14 @@ def close_interface():
 
 def shutdown_app():
     set_speaking(False)
+    try:
+        tts_manager.shutdown()
+    except Exception:
+        pass
+    try:
+        audio_manager.shutdown()
+    except Exception:
+        pass
     close_interface()
     threading.Timer(0.5, os._exit, args=(0,)).start()
 
@@ -464,15 +593,30 @@ async def _edge_save(text, path):
     await comm.save(path)
 
 
+def _tts_state_callback(state: str, text: str = "", result: str = "", tts_state: str = "", error: str = ""):
+    """Preserve already-delivered HUD text result while TTS updates speaking/interrupted/error visual state."""
+    if state == "tts_error":
+        set_vision_state(
+            "response_ready" if _last_state_result else "idle",
+            text=text,
+            tts_error=error,
+            tts_state=tts_state or "TTS ERROR",
+            preserve_result=True,
+        )
+        return
+    set_vision_state(state, text=text, tts_state=tts_state, preserve_result=True)
+
+
 # ==================== STREAMING TTS & INSTANT BARGE-IN ENGINE ==================== #
 tts_manager = StreamingTTSManager(
     voice=EDGE_VOICE,
     rate=EDGE_RATE,
     pitch=EDGE_PITCH,
     volume=EDGE_VOLUME,
-    state_callback=set_vision_state,
-    microphone_factory=get_microphone,
-    recognizer_factory=create_recognizer
+    state_callback=_tts_state_callback,
+    microphone_factory=audio_manager.get_microphone,
+    recognizer_factory=create_recognizer,
+    audio_lock=audio_lock
 )
 
 # Backward-compatibility alias for tests and background listeners
@@ -490,22 +634,28 @@ def trigger_barge_in(reason: str = "user"):
 
 
 def speak(text):
-    """Speaks a message with instant barge-in support."""
+    """Speaks a message with instant barge-in support. Never raises on TTS failure."""
     if not context.spoken_responses_enabled:
         print("[Silent Mode] vision:", text)
-        set_vision_state("executing", result=str(text))
-        return
+        return False
 
     cleaned = str(text).replace("\n", " ").strip().lstrip("-")
     if not cleaned:
-        return
+        return False
     print("vision:", cleaned)
     if callable(speak_edge):
         try:
-            return speak_edge(cleaned)
-        except Exception:
-            pass
-    tts_manager.speak_text(cleaned)
+            speak_edge(cleaned)
+            return True
+        except Exception as e:
+            print(f"[TTS Warning] speak_edge failed: {e}")
+    try:
+        tts_manager.speak_text(cleaned)
+        return not bool(tts_manager.last_error)
+    except Exception as e:
+        tts_manager.last_error = f"TTS playback error: {e}"
+        print(f"[TTS Warning] {tts_manager.last_error}")
+        return False
 
 
 def time_greeting():
@@ -567,7 +717,7 @@ def start_ollama_service():
 
         if sys.platform.startswith("win"):
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            subprocess.Popen([exe, "serve"], env=env, creationflags=flags)
+            subprocess.Popen([exe, "serve"], env=env, creationflags=flags, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         else:
             subprocess.Popen([exe, "serve"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -612,34 +762,112 @@ def verify_ollama_model(model_name=None):
     return False, target_model
 
 
-# ==================== STREAMING CONVERSATIONAL AI (Ollama) ==================== #
-def stream_conversational_response(prompt: str) -> Tuple[bool, str]:
+def check_ollama_status(auto_start: bool = True) -> dict:
     """
-    Streams conversational AI response from Ollama, splits tokens into sentences,
-    and plays sentence 1 immediately while sentence 2 is being generated.
-    Supports Normal, Detailed, and Entertainment modes with instant barge-in.
+    Diagnose Ollama availability and model readiness with explicit failure modes:
+    - connection_error: server unreachable / refused / not installed
+    - timeout: /api/tags timed out
+    - model_unavailable: server reachable, but no compatible model is installed
+    - ok: server reachable and active_model resolved
+    """
+    import urllib.request
+    import urllib.error
+    url = OLLAMA_API_URL.rstrip("/") + "/api/tags"
+
+    def _probe():
+        req = urllib.request.Request(url, headers={"User-Agent": "VISION-Assistant"})
+        with urllib.request.urlopen(req, timeout=2.5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return [m.get("name", "") for m in data.get("models", [])]
+
+    models = None
+    last_err = None
+    try:
+        models = _probe()
+    except urllib.error.URLError as e:
+        last_err = e
+    except Exception as e:
+        last_err = e
+
+    if models is None and auto_start:
+        if start_ollama_service():
+            try:
+                models = _probe()
+                last_err = None
+            except Exception as e:
+                last_err = e
+
+    if models is None:
+        err_str = str(last_err or "Unknown connection error")
+        err_lower = err_str.lower()
+        if "timed out" in err_lower or "timeout" in err_lower:
+            return {
+                "ok": False,
+                "status": "timeout",
+                "message": f"Ollama server at {OLLAMA_API_URL} timed out while listing models.",
+                "models": [],
+                "active_model": "",
+            }
+        exe = find_ollama_executable()
+        if not exe:
+            msg = "Ollama is not installed or ollama.exe was not found on this system."
+        else:
+            msg = f"Cannot connect to local Ollama server at {OLLAMA_API_URL} ({err_str}). Please start Ollama."
+        return {
+            "ok": False,
+            "status": "connection_error",
+            "message": msg,
+            "models": [],
+            "active_model": "",
+        }
+
+    if not models:
+        return {
+            "ok": False,
+            "status": "model_unavailable",
+            "message": f"Ollama is running, but no models are installed. Run: ollama pull {OLLAMA_MODEL}",
+            "models": [],
+            "active_model": "",
+        }
+
+    for m in models:
+        if m == OLLAMA_MODEL or OLLAMA_MODEL.startswith(m) or m.startswith(OLLAMA_MODEL) or m.split(":")[0] == OLLAMA_MODEL.split(":")[0]:
+            return {
+                "ok": True,
+                "status": "ok",
+                "message": "Ollama ready",
+                "models": models,
+                "active_model": m,
+            }
+
+    fallback_model = models[0]
+    print(f"[Ollama] Model '{OLLAMA_MODEL}' not found. Seamlessly using installed model '{fallback_model}'.")
+    update_config("ollama_model", fallback_model)
+    return {
+        "ok": True,
+        "status": "ok",
+        "message": f"Ollama ready (using {fallback_model})",
+        "models": models,
+        "active_model": fallback_model,
+    }
+
+
+# ==================== STREAMING CONVERSATIONAL AI (Ollama) ==================== #
+def stream_conversational_response(prompt: str, request_id: str = "") -> Tuple[bool, str]:
+    """
+    Streams conversational AI response from Ollama, collects generated text independently of TTS,
+    immediately publishes the text response to the HUD, and triggers TTS playback separately.
     Returns: (was_interrupted: bool, full_reply: str)
     """
-    if not is_ollama_service_running():
-        start_ollama_service()
+    diag = check_ollama_status(auto_start=True)
+    if not diag["ok"]:
+        msg = diag["message"]
+        print(f"[Ollama {diag['status']}] {msg}")
+        set_vision_state("error", text=prompt, result=msg, error=msg, request_id=request_id, hud_status="ERROR")
+        speak(msg)
+        return False, msg
 
-    active_model = OLLAMA_MODEL
-    is_installed, resolved_model = verify_ollama_model(OLLAMA_MODEL)
-    if is_installed:
-        active_model = resolved_model
-    else:
-        available = get_installed_ollama_models()
-        if available:
-            # Seamlessly pick the first available model so user is never blocked
-            active_model = available[0]
-            print(f"[Ollama] Model '{OLLAMA_MODEL}' not found. Seamlessly using installed model '{active_model}'.")
-            update_config("ollama_model", active_model)
-        else:
-            msg = f"Sir, no models are currently installed in Ollama. Please run 'ollama pull {OLLAMA_MODEL}' in your command prompt."
-            print(f"[Ollama] {msg}")
-            speak(msg)
-            return False, msg
-
+    active_model = diag["active_model"]
     memory = load_memory()
     mode, messages = prepare_chat_messages(
         user_prompt=prompt,
@@ -650,30 +878,104 @@ def stream_conversational_response(prompt: str) -> Tuple[bool, str]:
     )
 
     print(f"[Ollama Chat] Streaming response in mode='{mode}' model='{active_model}'...")
-    set_vision_state("generating", text=prompt)
+    set_vision_state("generating", text=prompt, request_id=request_id, hud_status="GENERATING RESPONSE")
+    tts_manager.cancel_event.clear()
 
     import ollama
+    ollama_err: Dict[str, str] = {}
     token_gen = stream_ollama_tokens(
         ollama_client=ollama,
         model_name=active_model,
         messages=messages,
         cancel_event=tts_manager.cancel_event,
-        max_tokens=600 if mode == "detailed" else (400 if mode == "entertainment" else 350)
+        max_tokens=600 if mode == "detailed" else (400 if mode == "entertainment" else 350),
+        error_out=ollama_err,
     )
 
     sentence_gen = split_stream_into_sentences(token_gen, tts_manager.cancel_event)
+    generated_sentences: List[str] = []
 
-    was_interrupted, full_reply = tts_manager.speak_stream(sentence_gen)
+    # Optional concurrent TTS feeder queue (decoupled from text collection)
+    tts_queue: Optional[queue.Queue] = queue.Queue() if context.spoken_responses_enabled else None
+    tts_thread: Optional[threading.Thread] = None
+    tts_result = {"interrupted": False, "error": ""}
 
-    if not was_interrupted:
+    if tts_queue is not None:
+        def _tts_iter():
+            while True:
+                item = tts_queue.get()
+                if item is None:
+                    break
+                yield item
+
+        def _tts_runner():
+            try:
+                interrupted, _ = tts_manager.speak_stream(_tts_iter())
+                tts_result["interrupted"] = interrupted
+                tts_result["error"] = tts_manager.last_error
+            except Exception as e:
+                tts_result["error"] = f"TTS error: {e}"
+                print(f"[TTS Warning] {tts_result['error']}")
+
+        tts_thread = threading.Thread(target=_tts_runner, daemon=True)
+        tts_thread.start()
+
+    try:
+        for sentence in sentence_gen:
+            if sentence:
+                generated_sentences.append(sentence)
+                if tts_queue is not None:
+                    tts_queue.put(sentence)
+    finally:
+        if tts_queue is not None:
+            tts_queue.put(None)
+
+    if ollama_err and not generated_sentences:
+        err_msg = ollama_err.get("message", "Ollama generation failed.")
+        print(f"[Ollama {ollama_err.get('type', 'error')}] {err_msg}")
+        if tts_thread is not None:
+            tts_thread.join(timeout=1.0)
+        set_vision_state("error", text=prompt, result=err_msg, error=err_msg, request_id=request_id, hud_status="ERROR")
+        speak(err_msg)
+        return False, err_msg
+
+    full_reply = " ".join(generated_sentences).strip()
+    was_cancelled = tts_manager.cancel_event.is_set()
+
+    if full_reply:
         context.add_turn(prompt, full_reply, "chat")
         save_conversation(prompt, full_reply)
-        set_vision_state("idle", result=full_reply)
-    else:
+        # Immediately publish generated text to HUD BEFORE/INDEPENDENTLY of TTS completion!
+        set_vision_state(
+            "response_ready",
+            text=prompt,
+            result=full_reply,
+            request_id=request_id,
+            hud_status="RESPONSE READY"
+        )
+
+    # Wait for independent TTS worker to finish (if enabled) so sequential commands don't overlap speech
+    if tts_thread is not None:
+        tts_thread.join()
+
+    tts_err = tts_result.get("error", "") or tts_manager.last_error
+    if tts_err and full_reply:
+        # Preserve visible text response and report TTS error separately
+        set_vision_state(
+            "response_ready",
+            text=prompt,
+            result=full_reply,
+            request_id=request_id,
+            tts_error=tts_err,
+            hud_status="RESPONSE READY"
+        )
+
+    was_interrupted = was_cancelled or tts_result.get("interrupted", False)
+    if was_interrupted:
         print("\n[Barge-In] Conversational generation and playback stopped!")
-        set_vision_state("interrupted")
+        set_vision_state("interrupted", preserve_result=True)
         time.sleep(0.2)
-        set_vision_state("listening")
+        set_vision_state("listening", preserve_result=True)
 
     return was_interrupted, full_reply
 
@@ -942,63 +1244,73 @@ dictation_active = False
 def enter_active_mode():
     global conversation_mode
     conversation_mode = True
-    set_vision_state("listening")
+    set_vision_state("listening", mic_state="MICROPHONE ACTIVE")
 
 
 def exit_active_mode():
     global conversation_mode, dictation_active
     conversation_mode = False
     dictation_active = False
-    set_vision_state("monitoring")
-    print("\n[Standby] Vision is in background standby. Clap twice to activate!")
+    set_vision_state("monitoring", mic_state="MICROPHONE OFF")
+    print("\n[Standby] Vision is in background standby. Say 'Vision' or clap twice to activate!")
 
 
 def run_active_listening_loop():
-    global dictation_active
+    global dictation_active, conversation_mode
     print("[Active mode] Continuous listening ON...")
     silence_count = 0
-    max_silence = 5  # after 5 consecutive empty listens (~25s), return to standby
+    max_silence = 12  # ~60s of complete idle silence before returning to standby
 
-    try:
-        with audio_lock:
-            with get_microphone() as persistent_source:
-                recognizer.adjust_for_ambient_noise(persistent_source, duration=0.6)
-                while conversation_mode:
-                    if dictation_active:
-                        set_vision_state("dictation")
-                        phrase = safe_listen(COMMAND_LISTEN_TIMEOUT, COMMAND_PHRASE_TIME, mode="dictation", active_source=persistent_source)
-                        if phrase:
-                            silence_count = 0
-                            if re.search(r"\b(?:stop dictation|exit dictation|end dictation)\b", phrase, re.I):
-                                dictation_active = False
-                                speak("Dictation stopped Sir.")
-                                set_vision_state("listening")
-                            else:
-                                print(f"[Dictation] {phrase}")
-                                set_vision_state("dictation", text=phrase)
-                                dictation_path = os.path.join(DATA_DIR, "dictation.txt")
-                                os.makedirs(DATA_DIR, exist_ok=True)
-                                with open(dictation_path, "a", encoding="utf-8") as f:
-                                    f.write(phrase + "\n")
+    set_vision_state("listening", mic_state="LISTENING")
+
+    while conversation_mode:
+        try:
+            if dictation_active:
+                set_vision_state("dictation", mic_state="LISTENING")
+                phrase = safe_listen(COMMAND_LISTEN_TIMEOUT, COMMAND_PHRASE_TIME, mode="dictation")
+                if phrase:
+                    silence_count = 0
+                    if re.search(r"\b(?:stop dictation|exit dictation|end dictation)\b", phrase, re.I):
+                        dictation_active = False
+                        speak("Dictation stopped Sir.")
+                        set_vision_state("listening", mic_state="LISTENING")
                     else:
-                        set_vision_state("listening")
-                        command = safe_listen(COMMAND_LISTEN_TIMEOUT, COMMAND_PHRASE_TIME, mode="command", active_source=persistent_source)
-                        if command:
-                            silence_count = 0
-                            set_vision_state("processing", text=command)
-                            process_command(command)
-                            if not conversation_mode:
-                                break
-                        else:
-                            silence_count += 1
-                            if silence_count >= max_silence:
-                                print("[Active mode] Inactivity timeout. Returning to background standby.")
-                                exit_active_mode()
-                                break
-                            time.sleep(0.04)
-    except Exception as e:
-        print(f"[Active mode] Stream exception: {e}")
-        exit_active_mode()
+                        print(f"[Dictation] {phrase}")
+                        set_vision_state("dictation", text=phrase, mic_state="TRANSCRIBING")
+                        dictation_path = os.path.join(DATA_DIR, "dictation.txt")
+                        os.makedirs(DATA_DIR, exist_ok=True)
+                        with open(dictation_path, "a", encoding="utf-8") as f:
+                            f.write(phrase + "\n")
+                        set_vision_state("dictation", mic_state="LISTENING")
+                else:
+                    silence_count += 1
+                    if silence_count >= max_silence:
+                        print("[Active mode] Inactivity timeout. Returning to background standby.")
+                        exit_active_mode()
+                        break
+                    time.sleep(0.04)
+            else:
+                command = safe_listen(COMMAND_LISTEN_TIMEOUT, COMMAND_PHRASE_TIME, mode="command")
+                if command:
+                    silence_count = 0
+                    set_vision_state("processing", text=command, mic_state="TEMPORARILY PAUSED")
+                    submit_voice_command(command)
+                    if not conversation_mode:
+                        break
+                    # Automatically and seamlessly return to listening for next command!
+                    set_vision_state("returning_to_listening", mic_state="RETURNING_TO_LISTENING")
+                    time.sleep(0.12)
+                else:
+                    silence_count += 1
+                    if silence_count >= max_silence:
+                        print("[Active mode] Inactivity timeout. Returning to background standby.")
+                        exit_active_mode()
+                        break
+                    time.sleep(0.04)
+        except Exception as e:
+            print(f"[Active mode] Listening loop recovery note: {e}")
+            set_vision_state("listening", mic_state="LISTENING", error=str(e))
+            time.sleep(0.2)
 
 
 # ==================== COMMAND UNDERSTANDING ==================== #
@@ -1215,13 +1527,78 @@ def execute_intent(intent, args, original_command):
     elif intent == "search":
         platform = str(args.get("platform", "google")).lower()
         query = str(args.get("query", "")).strip() or ask_followup("What should I search for?", 8, 10)
-        if query:
+        if not query:
+            reply = "I did not get the search query."
+            speak(reply)
+            return reply
+
+        if platform == "youtube" or not CONFIG.get("web_search_enabled", True):
             ok, reply = search_web(query, platform)
             context.update_action("search", {"query": query, "platform": platform}, reply)
             speak(reply)
+            return reply
+
+        def _research_ollama(msgs):
+            diag = check_ollama_status(auto_start=False)
+            if not diag.get("ok"):
+                return ""
+            import ollama
+            resp = ollama.chat(model=diag["active_model"], messages=msgs, options={"temperature": 0.3, "num_predict": 320})
+            return (resp.get("message") or {}).get("content", "").strip()
+
+        res = research_and_answer(
+            query,
+            config=CONFIG,
+            state_callback=set_vision_state,
+            ollama_generator=_research_ollama,
+        )
+        if res.get("ok"):
+            context.last_search_results = res.get("sources", [])
+            context.update_action("search", {"query": query, "platform": platform}, res["full_response"])
+            set_vision_state("response_ready", text=original_command, result=res["full_response"], hud_status="RESEARCH COMPLETE")
+            speak(res["answer"])
+            return res["full_response"]
         else:
-            reply = "I did not get the search query."
+            err_msg = res["answer"]
+            set_vision_state("error", text=original_command, result=err_msg, error=res.get("error", ""), hud_status="SEARCH ERROR")
+            speak(err_msg)
+            return err_msg
+
+    elif intent == "search_followup":
+        idx = int(args.get("index", 1))
+        results = getattr(context, "last_search_results", []) or []
+        if not results or idx < 1 or idx > len(results):
+            reply = "I do not have that search result stored, Sir."
             speak(reply)
+            return reply
+        item = results[idx - 1]
+        excerpt = item.get("page_excerpt") or item.get("snippet") or "No excerpt available."
+        reply = f"Result {idx}: {item['title']} ({item['domain']}). {excerpt}\nSource: {item['url']}"
+        speak(f"Result {idx} is {item['title']} from {item['domain']}. {excerpt[:220]}")
+        return reply
+
+    elif intent == "open_search_source":
+        idx = int(args.get("index", 0))
+        q_hint = str(args.get("query", "")).lower()
+        results = getattr(context, "last_search_results", []) or []
+        chosen = None
+        if 1 <= idx <= len(results):
+            chosen = results[idx - 1]
+        elif "doc" in q_hint or "official" in q_hint:
+            for r in results:
+                if any(k in (r.get("domain", "") + r.get("title", "")).lower() for k in ("docs.", "documentation", "official", "mediapipe", "python.org")):
+                    chosen = r
+                    break
+        if chosen is None and results:
+            chosen = results[0]
+        if chosen and sanitize_url(chosen["url"]):
+            webbrowser.open(chosen["url"])
+            reply = f"Opening {chosen['title']} ({chosen['url']})."
+            speak(f"Opening {chosen['title']}, Sir.")
+            return reply
+        reply = "I could not find a matching source link to open, Sir."
+        speak(reply)
+        return reply
 
     elif intent == "play_song":
         song = str(args.get("song", "")).strip()
@@ -1435,11 +1812,70 @@ def execute_intent(intent, args, original_command):
 
     elif intent == "save_preference":
         pref = str(args.get("preference", "")).strip()
+        is_upd = bool(args.get("is_update", False))
         if pref:
-            db_save_memory("preference", "user_preference", pref)
-            reply = f"Understood Sir. I will remember that you prefer {pref}."
+            p_low = pref.lower()
+            if any(w in p_low for w in ("explanation", "explanations", "concise", "detailed", "simple", "brief")):
+                pref_key = "explanation_style"
+            elif "class main" in p_low or ("java" in p_low and "class" in p_low):
+                pref_key = "java_class_style"
+            elif any(w in p_low for w in ("python", "java", "c++", "javascript", "typescript", "rust", "go")):
+                pref_key = "coding_language"
+            elif any(w in p_low for w in ("format", "markdown", "bullet")):
+                pref_key = "formatting_style"
+            else:
+                pref_key = "user_preference"
+            ok, act = db_save_memory_detailed(
+                "preference", pref_key, pref,
+                reason="update" if is_upd else "explicit"
+            )
+            if act == "blocked":
+                reply = "I cannot store sensitive credentials or private tokens in memory, Sir."
+            elif not ok:
+                reply = "I encountered a memory storage error while saving that preference, Sir."
+            elif act == "updated":
+                reply = f"Updated your preference, Sir: {pref}."
+            elif act == "unchanged":
+                reply = f"I already have that preference recorded, Sir: {pref}."
+            else:
+                reply = f"Understood Sir. I will remember that you prefer {pref}."
         else:
             reply = "Please state your preference clearly Sir."
+        speak(reply)
+
+    elif intent in ("save_memory_structured", "update_memory"):
+        cat = str(args.get("category", "note")).strip().lower()
+        key = str(args.get("key", "item")).strip().lower()
+        val = str(args.get("value", "")).strip()
+        reason = str(args.get("reason", "explicit")).strip()
+        if val:
+            ok, act = db_save_memory_detailed(cat, key, val, reason=reason)
+            if act == "blocked":
+                reply = "I cannot store sensitive credentials or private tokens in memory, Sir."
+            elif not ok:
+                reply = "I encountered a memory storage error, Sir."
+            elif act == "updated":
+                reply = f"Updated {key.replace('_', ' ')} to {val}, Sir."
+            elif act == "unchanged":
+                reply = f"I already have {key.replace('_', ' ')} recorded as {val}, Sir."
+            else:
+                reply = f"Understood Sir. Saved {key.replace('_', ' ')}: {val}."
+        else:
+            reply = "Please specify what you would like me to remember, Sir."
+        speak(reply)
+
+    elif intent == "recall_memory":
+        query = str(args.get("query", "")).strip()
+        try:
+            matches = db_retrieve_relevant(query, limit=5)
+        except Exception as e:
+            print(f"[Memory Recall Error] {e}")
+            matches = []
+        if matches:
+            parts = [f"{m['key'].replace('_', ' ')}: {m['value']}" for m in matches]
+            reply = "From your persistent memory, Sir: " + "; ".join(parts) + "."
+        else:
+            reply = f"I do not have any stored memory matching '{query}', Sir."
         speak(reply)
 
     elif intent == "list_memories":
@@ -1456,12 +1892,36 @@ def execute_intent(intent, args, original_command):
         deleted = False
         if "name" in query:
             deleted = db_delete_memory("user_name", "personal")
+            try:
+                mem = load_memory()
+                mem["name"] = ""
+                save_memory(mem)
+            except Exception:
+                pass
+        elif "explanation" in query:
+            deleted = db_delete_memory("explanation_style", "preference")
+            if not deleted:
+                mems = db_search_memories("explanation")
+                for m in mems:
+                    if db_delete_memory(m["key"], m["category"]):
+                        deleted = True
         elif "preference" in query:
-            deleted = db_delete_memory("user_preference", "preference")
+            deleted = db_delete_memory("user_preference", "preference") or db_delete_memory("explanation_style", "preference")
         else:
             mems = db_search_memories(query)
-            if mems:
-                deleted = db_delete_memory(mems[0]["key"], mems[0]["category"])
+            for m in mems:
+                if db_delete_memory(m["key"], m["category"]):
+                    deleted = True
+            # Also clean matching legacy JSON notes if present
+            try:
+                mem = load_memory()
+                orig_len = len(mem.get("notes", []))
+                mem["notes"] = [n for n in mem.get("notes", []) if query not in n.lower()]
+                if len(mem["notes"]) < orig_len:
+                    save_memory(mem)
+                    deleted = True
+            except Exception:
+                pass
         if deleted:
             reply = "I have removed that from my memory, Sir."
         else:
@@ -1471,10 +1931,20 @@ def execute_intent(intent, args, original_command):
     elif intent == "add_note":
         note = str(args.get("note", "")).strip()
         if note:
-            memory = load_memory()
-            memory["notes"].append(note)
-            save_memory(memory)
-            reply = "Okay Sir, I saved that in memory"
+            key = f"note_{abs(hash(note.lower())) % 1000000}"
+            ok, act = db_save_memory_detailed("note", key, note, reason="explicit_note")
+            if act == "blocked":
+                reply = "I cannot store sensitive credentials or private tokens in memory, Sir."
+            elif not ok:
+                reply = "I encountered a memory storage error while saving that note, Sir."
+            elif act == "unchanged":
+                reply = "That note is already saved in memory, Sir."
+            else:
+                memory = load_memory()
+                if note not in memory["notes"]:
+                    memory["notes"].append(note)
+                    save_memory(memory)
+                reply = "Okay Sir, I saved that in memory"
         else:
             reply = "Please say something to remember"
         speak(reply)
@@ -1482,29 +1952,41 @@ def execute_intent(intent, args, original_command):
     elif intent == "add_project_note":
         note = str(args.get("note", "")).strip()
         if note:
-            memory = load_memory()
-            if "project_notes" not in memory:
-                memory["project_notes"] = []
-            memory["project_notes"].append({"time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "note": note})
-            memory["notes"].append(f"[Project] {note}")
-            save_memory(memory)
-            reply = f"Understood Sir. Saved to your project memory: {note}"
+            key = f"project_note_{abs(hash(note.lower())) % 1000000}"
+            ok, act = db_save_memory_detailed("project", key, note, reason="project_note")
+            if act == "blocked":
+                reply = "I cannot store sensitive credentials or private tokens in memory, Sir."
+            elif not ok:
+                reply = "I encountered a memory storage error while saving that project note, Sir."
+            else:
+                memory = load_memory()
+                if "project_notes" not in memory:
+                    memory["project_notes"] = []
+                if f"[Project] {note}" not in memory["notes"]:
+                    memory["project_notes"].append({"time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "note": note})
+                    memory["notes"].append(f"[Project] {note}")
+                    save_memory(memory)
+                reply = f"Understood Sir. Saved to your project memory: {note}"
         else:
             reply = "Please say something to remember for the project Sir."
         speak(reply)
 
     elif intent == "show_notes":
-        notes = load_memory().get("notes", [])
+        db_notes = [m["value"] for m in db_list_all_memories("note")]
+        json_notes = load_memory().get("notes", [])
+        notes = db_notes if db_notes else json_notes
         if notes:
             speak("Your saved notes are")
             for i, note in enumerate(notes, start=1):
                 speak(f"Note {i}: {note}")
-            reply = "Notes read"
+            reply = "Notes read: " + "; ".join(notes)
         else:
             reply = "You do not have any saved notes"
             speak(reply)
 
     elif intent == "clear_notes":
+        for m in db_list_all_memories("note"):
+            db_delete_memory(m["key"], "note", reason="clear_notes")
         memory = load_memory()
         memory["notes"] = []
         save_memory(memory)
@@ -1526,8 +2008,9 @@ def execute_intent(intent, args, original_command):
             speak(reply)
 
     elif intent == "clear_memory":
-        save_memory({"name": "", "notes": [], "last_conversation": []})
-        reply = "Memory cleared successfully"
+        prompt_msg = "Are you sure you want to permanently clear all stored memories, Sir? Say yes to confirm or no to cancel."
+        context.set_confirmation("clear_all_memory", {}, prompt_msg)
+        reply = prompt_msg
         speak(reply)
 
     elif intent == "introduce":
@@ -1658,7 +2141,7 @@ def execute_intent(intent, args, original_command):
     return reply
 
 
-def process_command(command, input_method="voice"):
+def process_command(command, input_method="voice", request_id=""):
     original = command.strip()
     if not original:
         return
@@ -1673,19 +2156,34 @@ def process_command(command, input_method="voice"):
                 context.clear_confirmation()
                 if act == "whatsapp_call":
                     ok, reply = execute_whatsapp_call(args.get("contact", ""), args.get("phone"))
+                    set_vision_state("response_ready", text=original, result=reply, request_id=request_id, hud_status="RESPONSE READY")
                     speak(reply)
                 elif act == "whatsapp_send_message":
                     ok, reply = execute_whatsapp_message(args.get("contact", ""), args.get("message", ""), args.get("phone"))
+                    set_vision_state("response_ready", text=original, result=reply, request_id=request_id, hud_status="RESPONSE READY")
                     speak(reply)
                 elif act == "shutdown":
+                    set_vision_state("response_ready", text=original, result="Shutting down workstation now, Sir.", request_id=request_id, hud_status="RESPONSE READY")
                     speak("Shutting down workstation now, Sir.")
                     execute_shutdown()
                 elif act == "restart":
+                    set_vision_state("response_ready", text=original, result="Restarting workstation now, Sir.", request_id=request_id, hud_status="RESPONSE READY")
                     speak("Restarting workstation now, Sir.")
                     subprocess.run(["shutdown", "/r", "/t", "3"], check=False)
+                elif act == "clear_all_memory":
+                    cleared_cnt = db_clear_all_memories(reason="user_confirmed_clear_all")
+                    mem = load_memory()
+                    mem["name"] = ""
+                    mem["notes"] = []
+                    mem["project_notes"] = []
+                    save_memory(mem)
+                    msg = f"All persistent memories ({cleared_cnt} records) have been cleared consistently, Sir."
+                    set_vision_state("response_ready", text=original, result=msg, request_id=request_id, hud_status="RESPONSE READY")
+                    speak(msg)
                 return
             elif ans in ("no", "cancel", "stop", "abort", "nah", "mat karo"):
                 context.clear_confirmation()
+                set_vision_state("response_ready", text=original, result="Operation cancelled, Sir.", request_id=request_id, hud_status="RESPONSE READY")
                 speak("Operation cancelled, Sir.")
                 return
 
@@ -1695,7 +2193,7 @@ def process_command(command, input_method="voice"):
             print(f"[Context Continuity] Augmented '{original}' -> '{augmented}'")
             original = augmented
 
-        set_vision_state("processing", text=original)
+        set_vision_state("processing", text=original, request_id=request_id, hud_status="PROCESSING")
         db_append_turn("user", original, input_method=input_method)
 
         # Fast Deterministic & Contextual Pattern Matching
@@ -1708,47 +2206,197 @@ def process_command(command, input_method="voice"):
         print(f"[Routed Intent] {intent} -> {args}")
 
         if intent == "chat":
-            was_interrupted, reply = stream_conversational_response(original)
+            was_interrupted, reply = stream_conversational_response(original, request_id=request_id)
             if reply:
                 db_append_turn("assistant", reply, input_method=input_method, intent="chat")
         else:
             reply = execute_intent(intent, args, original)
-            if reply and not tts_manager.cancel_event.is_set():
-                set_vision_state("executing", text=original, result=str(reply or ""))
-                context.add_turn(original, reply or "", intent)
-                save_conversation(original, reply or "")
-                db_append_turn("assistant", str(reply or ""), input_method=input_method, intent=intent)
+            reply_str = str(reply or "")
+            if reply_str and not tts_manager.cancel_event.is_set():
+                context.add_turn(original, reply_str, intent)
+                save_conversation(original, reply_str)
+                db_append_turn("assistant", reply_str, input_method=input_method, intent=intent)
+                set_vision_state(
+                    "response_ready",
+                    text=original,
+                    result=reply_str,
+                    request_id=request_id,
+                    tts_error=tts_manager.last_error,
+                    hud_status="RESEARCH COMPLETE" if intent == "search" else "RESPONSE READY",
+                )
 
     except SystemExit:
         raise
     except Exception as e:
         print("Command execution error:", e)
-        set_vision_state("error", text=original, result=str(e))
+        set_vision_state("error", text=original, result=str(e), error=str(e), request_id=request_id, hud_status="ERROR")
         speak("I encountered an error processing that command Sir.")
 
 
 # ==================== HUD TEXT INPUT QUEUE POLLER ==================== #
 _last_user_query_id = None
+_hud_command_queue: "queue.Queue[Tuple[str, str, str, Optional[threading.Event]]]" = queue.Queue()
+_hud_worker_started = False
+_hud_worker_lock = threading.Lock()
+_voice_seq = 0
+_last_voice_text = ""
+_last_voice_ts = 0.0
 
-def user_query_poller():
-    """Poll data/user_query.json every 80ms to process queries typed into the holographic HUD."""
-    global _last_user_query_id
-    query_file = os.path.join(SCRIPT_DIR, "data", "user_query.json")
+
+def _command_worker_loop():
+    """Single sequential worker for HUD text and voice requests to prevent concurrent state/TTS races."""
     while True:
+        item = _hud_command_queue.get()
+        if len(item) == 4:
+            qid, qtext, method, done_evt = item
+        else:
+            qid, qtext, method = item
+            done_evt = None
         try:
-            if os.path.isfile(query_file):
-                with open(query_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                qid = data.get("query_id")
-                qtext = data.get("text", "").strip()
-                if qid and qid != _last_user_query_id and qtext:
-                    _last_user_query_id = qid
-                    print(f"\n[HUD Text Input] Received: '{qtext}'")
-                    # Wake up and process through the unified pipeline
-                    threading.Thread(target=process_command, args=(qtext, "text"), daemon=True).start()
+            process_command(qtext, input_method=method, request_id=qid)
+        except SystemExit:
+            if done_evt:
+                done_evt.set()
+            raise
+        except Exception as e:
+            print(f"[HUD Worker Error] Request {qid} failed: {e}")
+            set_vision_state("error", text=qtext, result=str(e), error=str(e), request_id=qid, hud_status="ERROR")
+        finally:
+            if done_evt:
+                done_evt.set()
+            _hud_command_queue.task_done()
+
+
+def submit_voice_command(text: str, timeout: float = 30.0) -> str:
+    """
+    Route recognized speech through the exact same Phase 1 serialized command queue & request_id pipeline.
+    Guards against duplicate back-to-back submissions.
+    """
+    global _voice_seq, _last_voice_text, _last_voice_ts
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return ""
+    now = time.time()
+    if cleaned.lower() == _last_voice_text.lower() and (now - _last_voice_ts) < 1.2:
+        return ""
+    _last_voice_text = cleaned
+    _last_voice_ts = now
+
+    _ensure_hud_worker_started()
+    _voice_seq += 1
+    qid = f"voice_{int(now * 1000)}_{_voice_seq:06d}"
+    done_evt = threading.Event()
+    _hud_command_queue.put((qid, cleaned, "voice", done_evt))
+    done_evt.wait(timeout=timeout)
+    return qid
+
+
+def _ensure_hud_worker_started():
+    global _hud_worker_started
+    with _hud_worker_lock:
+        if not _hud_worker_started:
+            threading.Thread(target=_command_worker_loop, name="HUDCommandWorker", daemon=True).start()
+            _hud_worker_started = True
+
+
+def _handle_hud_control_action(qtext: str):
+    if qtext == "__ACTIVATE_VOICE__":
+        print("[HUD Button] Talk clicked -> Activating voice mode")
+        threading.Thread(target=on_double_clap_detected, daemon=True).start()
+        return True
+    if qtext == "__STOP__":
+        print("[HUD Button] Stop clicked -> Triggering immediate barge-in stop")
+        try:
+            tts_manager.trigger_barge_in()
         except Exception:
             pass
-        time.sleep(0.08)
+        set_vision_state("interrupted", mic_state="INTERRUPTED", preserve_result=True)
+        try:
+            flag_p = os.path.join(tempfile.gettempdir(), "vision_interrupt.flag")
+            with open(flag_p, "w", encoding="utf-8") as ff:
+                ff.write("1")
+        except Exception:
+            pass
+        return True
+    return False
+
+
+def user_query_poller(requests_dir: Optional[str] = None, legacy_query_file: Optional[str] = None):
+    """Poll data/requests/*.json (atomic per-request queue) and legacy data/user_query.json."""
+    global _last_user_query_id
+    req_dir = requests_dir or os.path.join(SCRIPT_DIR, "data", "requests")
+    query_file = legacy_query_file or os.path.join(SCRIPT_DIR, "data", "user_query.json")
+    os.makedirs(req_dir, exist_ok=True)
+    _ensure_hud_worker_started()
+
+    # Ignore stale leftover files from prior sessions so backend restarts never replay old commands
+    startup_ts = time.time()
+    for fname in os.listdir(req_dir):
+        if fname.endswith(".json"):
+            fpath = os.path.join(req_dir, fname)
+            try:
+                os.remove(fpath)
+            except Exception as e:
+                print(f"[HUD Poller] Could not clear stale request {fname}: {e}")
+    if os.path.isfile(query_file):
+        try:
+            with open(query_file, "r", encoding="utf-8") as f:
+                stale_data = json.load(f)
+            _last_user_query_id = stale_data.get("query_id")
+        except Exception:
+            pass
+
+    while True:
+        try:
+            # 1. Process atomic per-request queue directory in chronological order
+            req_files = sorted(f for f in os.listdir(req_dir) if f.endswith(".json"))
+            for fname in req_files:
+                fpath = os.path.join(req_dir, fname)
+                try:
+                    with open(fpath, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                except Exception as e:
+                    print(f"[HUD Poller Error] Failed reading {fname}: {e}")
+                    data = None
+                try:
+                    os.remove(fpath)
+                except Exception as e:
+                    print(f"[HUD Poller Error] Failed removing {fname}: {e}")
+
+                if not isinstance(data, dict):
+                    continue
+                qid = str(data.get("query_id") or data.get("request_id") or "")
+                qtext = str(data.get("text", "")).strip()
+                method = str(data.get("input_method", "text"))
+                if qid and qtext:
+                    if _handle_hud_control_action(qtext):
+                        continue
+                    print(f"\n[HUD Text Input] Queued ({qid}): '{qtext}'")
+                    if _hud_command_queue.empty():
+                        set_vision_state("processing", text=qtext, request_id=qid, hud_status="PROCESSING")
+                    _hud_command_queue.put((qid, qtext, method))
+
+            # 2. Backward-compatible single-file mailbox (for HUD buttons or legacy callers)
+            if os.path.isfile(query_file):
+                try:
+                    with open(query_file, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    qid = str(data.get("query_id") or "")
+                    qtext = str(data.get("text", "")).strip()
+                    method = str(data.get("input_method", "text"))
+                    ts = float(data.get("timestamp", 0) or 0)
+                    if qid and qid != _last_user_query_id and qtext and ts >= (startup_ts - 1.0):
+                        _last_user_query_id = qid
+                        if not _handle_hud_control_action(qtext):
+                            print(f"\n[HUD Text Input] Queued ({qid}): '{qtext}'")
+                            if _hud_command_queue.empty():
+                                set_vision_state("processing", text=qtext, request_id=qid, hud_status="PROCESSING")
+                            _hud_command_queue.put((qid, qtext, method))
+                except Exception as e:
+                    print(f"[HUD Poller Error] Legacy mailbox read failed: {e}")
+        except Exception as e:
+            print(f"[HUD Poller Error] Unexpected loop error: {e}")
+        time.sleep(0.05)
 
 
 # ==================== CONTINUOUS CLAP & ACTIVATION ENGINE ==================== #
@@ -1787,11 +2435,6 @@ def keyboard_activation_listener():
         pass
 
 
-def is_wake_phrase(text):
-    t = re.sub(r"\s+", " ", re.sub(r"[^a-z ]", " ", text.lower())).strip()
-    return any(p in t for p in WAKE_PHRASES) or t in ("vision", "hey vision", "jarvis")
-
-
 def wake_word_background_listener():
     """Continuous background listener that detects wake phrases ('Vision', 'Hey Vision', 'Jarvis') while in standby."""
     while True:
@@ -1823,17 +2466,9 @@ def start_vision():
     # Start HUD text input query poller for unified voice + text pipeline
     threading.Thread(target=user_query_poller, name="HUDQueryPoller", daemon=True).start()
 
-    # Start continuous background wake-phrase listener ('Vision', 'Hey Vision', 'Jarvis')
-    threading.Thread(target=wake_word_background_listener, name="WakeWordListener", daemon=True).start()
-
-    # Initialize and start continuous background ClapDetector
-    clap_detector = ClapDetector(
-        device_index=CONFIG.get("microphone_device_index"),
-        sensitivity=CONFIG.get("clap_sensitivity", "medium"),
-        diagnostic_mode=CONFIG.get("debug_audio_meter", False),
-        on_double_clap=on_double_clap_detected
-    )
-    clap_detector.start()
+    # Start unified single-owner standby monitor (double-clap + energy-gated wake-word)
+    clap_detector = audio_manager.clap_detector
+    audio_manager.start_standby_monitor()
 
     # Start non-blocking keyboard listener thread
     threading.Thread(target=keyboard_activation_listener, daemon=True).start()
@@ -1850,32 +2485,33 @@ def start_vision():
 
     while True:
         try:
-            set_vision_state("monitoring")
-            if clap_detector:
-                clap_detector.resume()
-
-            # Wait for double-clap or keyboard activation
-            while True:
-                if activation_trigger_event.wait(timeout=0.3):
-                    activation_trigger_event.clear()
-                    break
-
-            # Transition from Standby to Active Listening
-            if clap_detector:
-                clap_detector.pause()
-
-            set_vision_state("activating")
-            time.sleep(0.2)
-            open_interface()
-
             if first_boot:
-                speak(f"{time_greeting()} Sir. Vision online. All systems running at optimal performance. What is the plan?")
                 first_boot = False
+                audio_manager.pause_standby()
+                set_vision_state("activating", mic_state="MIC INITIALIZING")
+                time.sleep(0.15)
+                open_interface()
+                speak(f"{time_greeting()} Sir. Vision online. All systems running at optimal performance. What is the plan?")
+                enter_active_mode()
+                run_active_listening_loop()
             else:
-                speak("Yes Sir. I am listening.")
+                audio_manager.resume_standby()
 
-            enter_active_mode()
-            run_active_listening_loop()
+                # Wait for double-clap, wake word, or HUD/keyboard activation
+                while True:
+                    if activation_trigger_event.wait(timeout=0.3):
+                        activation_trigger_event.clear()
+                        break
+
+                # Transition from Standby to Active Listening
+                audio_manager.pause_standby()
+
+                set_vision_state("activating", mic_state="MIC INITIALIZING")
+                time.sleep(0.15)
+                open_interface()
+                speak("Yes Sir. I am listening.")
+                enter_active_mode()
+                run_active_listening_loop()
 
         except SystemExit:
             break
@@ -1886,8 +2522,15 @@ def start_vision():
 
 
 def main():
+    logger = setup_logging(level_name=CONFIG.get("log_level", "INFO"))
+    logger.info("VISION starting up from %s (portable=%s)", SCRIPT_DIR, os.environ.get("VISION_PORTABLE") == "1")
+    deps = validate_dependencies()
+    if not deps["ok"]:
+        logger.warning("Missing required dependencies: %s", deps["missing_required"])
+
     # 1. Enforce single-instance execution
     if not acquire_instance_lock():
+        logger.info("Another VISION instance is already running. Exiting cleanly.")
         print("[VISION AI] Another instance is already running in the background. Exiting cleanly.")
         return
 

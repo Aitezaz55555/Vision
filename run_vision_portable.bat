@@ -115,11 +115,10 @@ if /i not "!USE_PORTABLE_MODELS!"=="N" (
 )
 echo.
 
-:: 8. Check / Start Ollama Service via Python (Robust & cross-version)
-python -c "import vision; sys_ok = vision.is_ollama_service_running(); exit(0 if sys_ok else 1)" >nul 2>nul
+:: 8. Lightweight Ollama reachability check (avoids importing full vision.py in preflight)
+python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:11434/api/tags', timeout=1.5).close()" >nul 2>nul
 if %errorlevel% neq 0 (
-    echo [INFO] Starting Ollama background server...
-    python -c "import vision; vision.start_ollama_service()" >nul 2>nul
+    echo [INFO] Local Ollama service is not running yet; VISION will report or start it automatically.
 )
 
 :: 9. Launch Application Entry Point

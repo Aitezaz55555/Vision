@@ -255,24 +255,71 @@ def match_deterministic_intent(user_text: str, context: ConversationContext) -> 
         c = m_wa_chat.group(1) or m_wa_chat.group(2)
         return "whatsapp_open_chat", {"contact": c.strip()}
 
-    # 9. Permanent Personal Memory & Preferences
+    # 9. Permanent Personal Memory & Preferences (Questions/Recall BEFORE Storage)
     if re.search(r"\b(?:what is my name|who am i|what did i tell you about my name|do you know my name|tell me my name)\b", cmd, re.I):
         return "get_name", {}
 
-    m_name = re.search(r"\b(?:remember that my name is|actually,? my (?:preferred )?name is|my name is|call me)\s+([a-zA-Z]+)\b", raw, re.I)
+    # Recall questions about stored preferences, project, or details
+    m_recall_q = re.search(
+        r"^(?:what|which)\s+(?:(explanation\s+style|programming\s+language|coding\s+language|language|preference|preferences|python\s+version|project)\s+(?:do\s+i\s+(?:prefer|use)|am\s+i\s+(?:using|working\s+on))|(?:are\s+we\s+(?:currently\s+)?(?:developing|building|working\s+on))|(?:project\s+am\s+i\s+working\s+on))\b",
+        cmd,
+        re.I,
+    )
+    if m_recall_q:
+        q_topic = (m_recall_q.group(1) or "project").strip().lower()
+        return "recall_memory", {"query": q_topic}
+
+    m_name = re.search(r"\b(?:remember that my name is|actually,? my (?:preferred )?name is|my name is|call me|change (?:my )?(?:preferred )?name to|update (?:my )?(?:preferred )?name to|set (?:my )?(?:preferred )?name to)\s+([a-zA-Z]+)\b", raw, re.I)
     if m_name:
         return "set_name", {"name": m_name.group(1).strip().title()}
 
-    m_rem_pref = re.search(r"\bremember that i prefer\s+(.+)\b", raw, re.I)
-    if m_rem_pref:
-        return "save_preference", {"preference": m_rem_pref.group(1).strip()}
+    # Explicit corrections / version updates (e.g., "I actually use Python 3.14, not Python 3.13", "I upgraded the project to Python 3.14")
+    m_py_ver = re.search(
+        r"\b(?:i\s+(?:actually\s+use|am\s+now\s+using|upgraded\s+(?:the\s+project\s+)?to|switched\s+to)|my\s+project\s+uses)\s+(python\s+\d+(?:\.\d+)*)\b",
+        raw,
+        re.I,
+    )
+    if m_py_ver:
+        return "update_memory", {
+            "category": "project",
+            "key": "python_version",
+            "value": m_py_ver.group(1).strip(),
+            "reason": "correction" if "actually" in raw.lower() or "not " in raw.lower() else "update",
+        }
+
+    # Project identity / description
+    m_proj_name = re.search(r"\b(?:my|our|the)\s+project\s+is\s+called\s+([a-zA-Z0-9_\-\s]{2,40})\b", raw, re.I)
+    if m_proj_name:
+        return "save_memory_structured", {
+            "category": "project",
+            "key": "project_name",
+            "value": m_proj_name.group(1).strip(" .!?"),
+        }
+
+    # Explicit preference storage or update (never match questions ending with '?')
+    if not raw.strip().endswith("?"):
+        m_rem_pref = re.search(r"\b(?:remember that\s+)?i\s+(now\s+)?prefer\s+(.+)\b", raw, re.I)
+        if m_rem_pref:
+            is_upd = bool(m_rem_pref.group(1))
+            pref_val = m_rem_pref.group(2).strip(" .!")
+            return "save_preference", {"preference": pref_val, "is_update": is_upd}
 
     if re.search(r"\b(?:show (?:me )?what you remember|what do you remember(?: about me)?|show memories|list memories)\b", cmd, re.I):
         return "list_memories", {}
 
-    m_forget = re.search(r"\b(?:forget (?:my )?(?:previous )?(?:preference|name|notes?)|forget that)\s*(.*)\b", cmd, re.I)
+    if re.search(r"\b(?:clear\s+(?:all\s+)?memor(?:y|ies)|wipe\s+(?:all\s+)?memor(?:y|ies)|erase\s+(?:all\s+)?memor(?:y|ies))\b", cmd, re.I):
+        return "clear_memory", {}
+
+    if re.search(r"\b(?:forget (?:my )?(?:preferred )?name|delete (?:my )?(?:preferred )?name|remove (?:my )?(?:preferred )?name)\b", cmd, re.I):
+        return "forget_memory", {"query": "name"}
+
+    if re.search(r"\b(?:forget (?:my )?(?:preferred )?(?:explanation\s+)?preference|delete (?:my )?(?:preferred )?(?:explanation\s+)?preference)\b", cmd, re.I):
+        q = "explanation" if "explanation" in cmd.lower() else "preference"
+        return "forget_memory", {"query": q}
+
+    m_forget = re.search(r"\b(?:forget (?:my )?(?:previous )?(?:preference|name|notes?)|forget that|forget)\s*(.*)\b", cmd, re.I)
     if m_forget:
-        return "forget_memory", {"query": m_forget.group(1).strip()}
+        return "forget_memory", {"query": m_forget.group(1).strip() or "all"}
 
     m_proj_note = re.search(r"\bremember (?:this )?(?:for |in )?(?:our |my |the )?(?:current )?project[:\s]*(.*)\b", raw, re.I)
     if m_proj_note:
@@ -280,7 +327,7 @@ def match_deterministic_intent(user_text: str, context: ConversationContext) -> 
         return "add_project_note", {"note": note_text}
 
     m_note = re.search(r"\b(?:remember that|save note|add note|yaad rakhna ki)\s+(.+)\b", cmd, re.I)
-    if m_note:
+    if m_note and not raw.strip().endswith("?"):
         return "add_note", {"note": m_note.group(1).strip()}
 
     if re.search(r"\b(?:show (?:my )?notes|what are my notes|read (?:my )?notes|notes dikhao)\b", cmd, re.I):
@@ -319,16 +366,43 @@ def match_deterministic_intent(user_text: str, context: ConversationContext) -> 
             return "open_app", {"app": norm}
 
     # 10. Web Search & Online Research
-    if re.search(r"\b(?:search|look up)\b", cmd, re.I):
-        plat = "google"
-        if "youtube" in cmd:
-            plat = "youtube"
-        # Clean query: strip search verbs, platforms, and filler words
-        q = re.sub(r"^(?:search (?:the internet|the web|google|online)? (?:for )?|find (?:me )?(?:information (?:about|on) )?|look up )", "", cmd, flags=re.I).strip()
-        q = re.sub(r"\b(?:on|in)?\s*(?:youtube|google)\b", "", q, flags=re.I).strip()
-        q = re.sub(r"^(?:for |about |tutorials on |videos of )", "", q, flags=re.I).strip()
-        q = re.sub(r"^(?:the |a |an )", "", q, flags=re.I).strip()
-        return "search", {"query": q or cmd, "platform": plat}
+    last_results = getattr(context, "last_search_results", None) or []
+    if last_results:
+        m_ord = re.search(r"\b(?:explain|summarize|summarise|tell me (?:more )?about|what is)\s+(?:the\s+)?(first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th|\d+)\s+(?:result|source|link)\b", cmd, re.I)
+        if m_ord:
+            ord_map = {"first": 1, "1st": 1, "second": 2, "2nd": 2, "third": 3, "3rd": 3, "fourth": 4, "4th": 4, "fifth": 5, "5th": 5}
+            tok = m_ord.group(1).lower()
+            idx = ord_map.get(tok) or int(tok)
+            return "search_followup", {"index": idx}
+
+        m_open_src = re.search(r"\bopen\s+(?:the\s+)?(?:(first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th)\s+(?:result|source|link)|(?:official\s+)?documentation|(?:the\s+)?source)\b", cmd, re.I)
+        if m_open_src:
+            ord_map = {"first": 1, "1st": 1, "second": 2, "2nd": 2, "third": 3, "3rd": 3, "fourth": 4, "4th": 4, "fifth": 5, "5th": 5}
+            tok = (m_open_src.group(1) or "").lower()
+            idx = ord_map.get(tok, 0)
+            return "open_search_source", {"index": idx, "query": cmd}
+
+    is_explicit_search = bool(re.search(r"\b(?:search|look up)\b", cmd, re.I))
+    is_current_research = bool(re.search(
+        r"\b(?:latest\s+(?:ai\s+)?news|latest\s+(?:developments|features|updates|releases)|"
+        r"find\s+(?:the\s+best|information\s+about|official\s+documentation)|"
+        r"compare\s+the\s+latest)\b",
+        cmd,
+        re.I,
+    ))
+    if is_explicit_search or is_current_research:
+        plat = "youtube" if "youtube" in cmd.lower() else "google"
+        q = re.sub(
+            r"^(?:search\s+(?:the\s+internet|the\s+web|google|online|for)?\s*|find\s+(?:me\s+)?(?:information\s+(?:about|on)\s+)?|look\s+up\s+)",
+            "",
+            raw.strip(" ?!."),
+            flags=re.I,
+        ).strip()
+        q = re.sub(r"\b(?:on|in)\s+(?:youtube|google)\b", "", q, flags=re.I).strip()
+        q = re.sub(r"^(?:for|about)\s+", "", q, flags=re.I).strip()
+        q = re.sub(r"^(?:the\s+)?official\s+documentation\s+(?:of|for)\s+(.+)$", r"\1 official documentation", q, flags=re.I).strip()
+        q = re.sub(r"^(?:the|a|an)\s+", "", q, flags=re.I).strip()
+        return "search", {"query": q or raw.strip(" ?!."), "platform": plat}
 
     # 11. Sleep, Standby & Dictation Modes
     if re.search(r"\b(?:start dictation|enter dictation|dictation mode|transcribe speech|type what i say)\b", cmd, re.I):

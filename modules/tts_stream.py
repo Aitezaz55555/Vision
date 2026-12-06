@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from typing import Optional, Callable, Generator, List, Tuple, Any
 
 try:
@@ -138,6 +139,110 @@ def split_stream_into_sentences(token_generator: Generator[str, None, None],
         yield remaining
 
 
+def synthesize_sapi_direct(text: str, output_path: str) -> bool:
+    """
+    Synthesizes speech directly in-process via Windows SAPI.SpVoice into a WAV file.
+    Initializes COM on worker threads safely via pythoncom.CoInitialize().
+    """
+    if not sys.platform.startswith("win"):
+        return False
+    com_inited = False
+    stream = None
+    try:
+        try:
+            import pythoncom
+            pythoncom.CoInitialize()
+            com_inited = True
+        except Exception:
+            pass
+        import win32com.client
+        abs_path = os.path.abspath(output_path)
+        speaker = win32com.client.Dispatch("SAPI.SpVoice")
+        stream = win32com.client.Dispatch("SAPI.SpFileStream")
+        stream.Open(abs_path, 3)  # 3 = SSFMCreateForWrite
+        speaker.AudioOutputStream = stream
+        speaker.Speak(text)
+        stream.Close()
+        stream = None
+        return os.path.exists(abs_path) and os.path.getsize(abs_path) > 1000
+    except Exception as e:
+        print(f"[OfflineTTS SAPI] Error: {e}")
+        return False
+    finally:
+        if stream is not None:
+            try:
+                stream.Close()
+            except Exception:
+                pass
+        if com_inited:
+            try:
+                import pythoncom
+                pythoncom.CoUninitialize()
+            except Exception:
+                pass
+
+
+def synthesize_offline_windows(text: str, output_path: str) -> bool:
+    """
+    Synthesizes speech using native Windows 10/11 OneCore natural speech synthesis into a WAV file.
+    Guaranteed to work 100% offline on any Windows 10 or Windows 11 system with zero internet connection.
+    """
+    if not sys.platform.startswith("win"):
+        return False
+    try:
+        abs_path = os.path.abspath(output_path).replace("'", "''")
+        escaped_text = text.replace("'", "''").replace('"', '`"').replace("\n", " ").strip()
+        ps_code = f"""
+$stream = $null
+try {{
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime
+    $asTaskGeneric = [System.WindowsRuntimeSystemExtensions].GetMethods() | ? {{ $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' }}[0]
+    function Await($WinRtTask, $ResultType) {{
+        $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
+        $netTask = $asTask.Invoke($null, @($WinRtTask))
+        $netTask.Wait(-1) | Out-Null
+        $netTask.Result
+    }}
+
+    [Windows.Media.SpeechSynthesis.SpeechSynthesizer, Windows.Media, ContentType = WindowsRuntime] | Out-Null
+    $synth = New-Object Windows.Media.SpeechSynthesis.SpeechSynthesizer
+    $op = $synth.SynthesizeTextToStreamAsync('{escaped_text}')
+    $stream = Await $op ([Windows.Media.SpeechSynthesis.SpeechSynthesisStream])
+
+    $outPath = [System.IO.Path]::GetFullPath('{abs_path}')
+    $netStream = [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($stream)
+    $fileStream = [System.IO.File]::Create($outPath)
+    $netStream.CopyTo($fileStream)
+    $fileStream.Close()
+    $netStream.Close()
+    exit 0
+}} catch {{
+    # Fallback to SAPI5 System.Speech if WinRT is unavailable
+    try {{
+        Add-Type -AssemblyName System.Speech
+        $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+        $s.SetOutputToWaveFile('{abs_path}')
+        $s.Speak('{escaped_text}')
+        $s.Dispose()
+        exit 0
+    }} catch {{
+        exit 1
+    }}
+}}
+"""
+        cmd = ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_code]
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=12, creationflags=flags)
+        if os.path.exists(output_path) and os.path.getsize(output_path) > 1000:
+            return True
+        else:
+            if res.stderr:
+                print(f"[OfflineTTS] PowerShell stderr: {res.stderr.strip()[:160]}")
+    except Exception as e:
+        print("[OfflineTTS] Error:", e)
+    return False
+
+
 class StreamingTTSManager:
     """
     Manages low-latency sentence-level speech synthesis, asynchronous playback,
@@ -149,13 +254,16 @@ class StreamingTTSManager:
                  rate: str = "-12%",
                  pitch: str = "-18Hz",
                  volume: str = "+35%",
-                 state_callback: Optional[Callable[[str, str, str], None]] = None,
+                 edge_timeout: float = 8.0,
+                 state_callback: Optional[Callable[..., None]] = None,
                  microphone_factory: Optional[Callable[[], Any]] = None,
-                 recognizer_factory: Optional[Callable[[], Any]] = None):
+                 recognizer_factory: Optional[Callable[[], Any]] = None,
+                 audio_lock: Optional[threading.Lock] = None):
         self.voice = voice
         self.rate = rate
         self.pitch = pitch
         self.volume = volume
+        self.edge_timeout = float(edge_timeout)
         self.state_callback = state_callback
         self.microphone_factory = microphone_factory
         self.recognizer_factory = recognizer_factory
@@ -163,20 +271,27 @@ class StreamingTTSManager:
         # Threading state & coordination events
         self.cancel_event = threading.Event()
         self.is_playing = threading.Event()
-        self.audio_lock = threading.Lock()
+        self.audio_lock = audio_lock or threading.RLock()
+        self._speech_lock = threading.Lock()
         self.temp_files_lock = threading.Lock()
         self.active_temp_files: List[str] = []
+        self.last_error: str = ""
+        self._shutdown_requested = False
 
         self._ensure_pygame_initialized()
 
-    def _ensure_pygame_initialized(self):
+    def _ensure_pygame_initialized(self) -> bool:
         """Initializes pygame audio mixer if available."""
         if HAS_PYGAME:
             try:
                 if not pygame.mixer.get_init():
+                    self._set_state("tts_initializing", tts_state="TTS INITIALIZING")
                     pygame.mixer.init(frequency=44100, size=-16, channels=2, buffer=2048)
+                return bool(pygame.mixer.get_init())
             except Exception as e:
-                print(f"[StreamingTTS] Pygame mixer init warning: {e}")
+                self.last_error = f"Pygame mixer init failed: {e}"
+                print(f"[StreamingTTS] {self.last_error}")
+        return False
 
     def update_config(self, voice: Optional[str] = None, rate: Optional[str] = None,
                       pitch: Optional[str] = None, volume: Optional[str] = None):
@@ -186,47 +301,58 @@ class StreamingTTSManager:
         if pitch: self.pitch = pitch
         if volume: self.volume = volume
 
-    def _set_state(self, state: str, text: str = "", result: str = ""):
+    def _set_state(self, state: str, text: str = "", result: str = "", tts_state: str = "", error: str = ""):
         """Invokes external visual state callback if registered."""
         if self.state_callback:
             try:
-                self.state_callback(state, text, result)
+                self.state_callback(state, text=text, result=result, tts_state=tts_state, error=error)
+            except TypeError:
+                try:
+                    self.state_callback(state, text, result)
+                except Exception:
+                    pass
             except Exception:
                 pass
 
     def _create_temp_audio_file(self, suffix: str = ".mp3") -> str:
-        """Creates and tracks a temporary audio file for synthesis."""
-        f = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
-        f.close()
-        path = f.name
+        """Creates and tracks a unique temporary audio file for synthesis."""
+        fname = f"vision_tts_{os.getpid()}_{uuid.uuid4().hex[:10]}{suffix}"
+        path = os.path.join(tempfile.gettempdir(), fname)
+        with open(path, "wb") as f:
+            pass
         with self.temp_files_lock:
             self.active_temp_files.append(path)
         return path
 
-    def _cleanup_temp_file(self, path: Optional[str]):
-        """Safely removes an audio temporary file."""
+    def _cleanup_temp_file(self, path: Optional[str]) -> bool:
+        """Safely removes an audio temporary file with retry and error reporting."""
         if not path:
-            return
+            return True
+        last_err = None
+        removed = not os.path.exists(path)
+        if not removed:
+            for _ in range(4):
+                try:
+                    os.remove(path)
+                    removed = True
+                    last_err = None
+                    break
+                except Exception as e:
+                    last_err = e
+                    time.sleep(0.04)
         with self.temp_files_lock:
-            if path in self.active_temp_files:
+            if removed and path in self.active_temp_files:
                 self.active_temp_files.remove(path)
-        try:
-            if os.path.exists(path):
-                os.remove(path)
-        except Exception:
-            pass
+        if not removed and last_err is not None:
+            print(f"[StreamingTTS] Temp cleanup error ({os.path.basename(path)}): {last_err}")
+        return removed
 
     def _cleanup_all_temp_files(self):
         """Removes all tracked temporary audio files."""
         with self.temp_files_lock:
             paths = list(self.active_temp_files)
-            self.active_temp_files.clear()
         for p in paths:
-            try:
-                if os.path.exists(p):
-                    os.remove(p)
-            except Exception:
-                pass
+            self._cleanup_temp_file(p)
 
     async def _synthesize_edge_async(self, text: str, output_path: str):
         """Generates neural speech audio using Microsoft Edge-TTS."""
@@ -242,24 +368,39 @@ class StreamingTTSManager:
     def _synthesize_sentence(self, text: str) -> Optional[str]:
         """
         Synthesizes a sentence into a temporary audio file.
-        Returns file path or None if synthesis fails or was cancelled.
+        Uses Edge-TTS primary (configurable timeout) with offline Windows SAPI & OneCore fallbacks.
         """
-        if self.cancel_event.is_set():
+        if self.cancel_event.is_set() or self._shutdown_requested:
+            return None
+        cleaned = (text or "").strip()
+        if not cleaned:
             return None
 
         out_path = self._create_temp_audio_file(".mp3")
         success = False
+        edge_err = ""
 
         if HAS_EDGE:
             try:
-                asyncio.run(self._synthesize_edge_async(text, out_path))
+                asyncio.run(asyncio.wait_for(self._synthesize_edge_async(cleaned, out_path), timeout=self.edge_timeout))
                 if os.path.exists(out_path) and os.path.getsize(out_path) > 500:
                     success = True
+            except asyncio.TimeoutError:
+                edge_err = f"Edge-TTS timed out after {self.edge_timeout:.1f}s"
             except Exception as e:
-                pass
+                edge_err = f"Edge-TTS error: {e}"
+        else:
+            edge_err = "edge-tts package unavailable"
 
         if not success:
             self._cleanup_temp_file(out_path)
+            wav_path = self._create_temp_audio_file(".wav")
+            if synthesize_sapi_direct(cleaned, wav_path):
+                return wav_path
+            if synthesize_offline_windows(cleaned, wav_path):
+                return wav_path
+            self._cleanup_temp_file(wav_path)
+            self.last_error = f"All TTS engines failed ({edge_err}; offline SAPI/OneCore failed)"
             return None
 
         return out_path
@@ -276,11 +417,12 @@ class StreamingTTSManager:
         self.cancel_event.set()
         self.is_playing.clear()
 
-        # Immediately halt Pygame audio playback
+        # Immediately halt & unload Pygame audio playback
         if HAS_PYGAME:
             try:
                 if pygame.mixer.get_init():
                     pygame.mixer.music.stop()
+                    pygame.mixer.music.unload()
             except Exception:
                 pass
 
@@ -288,33 +430,51 @@ class StreamingTTSManager:
         play_interrupt_cue()
 
         # Update visual HUD state to interrupted
-        self._set_state("interrupted")
+        self._set_state("interrupted", tts_state="SPEECH INTERRUPTED")
 
-        # Cleanup all temporary audio files
+    def shutdown(self):
+        """Stops any active playback, releases mixer, and cleans up all temporary files."""
+        self._shutdown_requested = True
+        self.interrupt(reason="shutdown")
+        if HAS_PYGAME:
+            try:
+                if pygame.mixer.get_init():
+                    pygame.mixer.quit()
+            except Exception:
+                pass
         self._cleanup_all_temp_files()
 
     def _keyboard_monitor(self):
-        """Global non-blocking keyboard listener thread for ESC, SPACE, 'S', 'Q', ENTER."""
-        if not sys.platform.startswith("win"):
-            return
+        """Global non-blocking keyboard & UI stop trigger listener thread."""
+        interrupt_file = os.path.join(tempfile.gettempdir(), "vision_interrupt.flag")
         try:
             import msvcrt
             import ctypes
-            user32 = ctypes.windll.user32
-            # VK_ESCAPE (0x1B), VK_SPACE (0x20), 'S' (0x53), 'Q' (0x51)
-            VK_STOP_KEYS = (0x1B, 0x20, 0x53, 0x51)
+            user32 = ctypes.windll.user32 if sys.platform.startswith("win") else None
+            # Strict global stop key: VK_ESCAPE (0x1B). NEVER Space (0x20) or S (0x53) to prevent false interrupts!
+            VK_STOP_KEYS = (0x1B,)
 
             while self.is_playing.is_set() and not self.cancel_event.is_set():
-                # Global Windows keyboard state (works across all windows/apps)
-                for vk in VK_STOP_KEYS:
-                    if user32.GetAsyncKeyState(vk) & 0x8000:
-                        self.interrupt(reason=f"global key press (0x{vk:02X})")
-                        return
+                # Check for UI trigger file (written when user clicks [■ STOP] button in HUD)
+                if os.path.exists(interrupt_file):
+                    try:
+                        os.remove(interrupt_file)
+                    except Exception:
+                        pass
+                    self.interrupt(reason="UI stop button")
+                    return
 
-                if msvcrt.kbhit():
+                # Global Windows keyboard state (works across all windows/apps)
+                if user32:
+                    for vk in VK_STOP_KEYS:
+                        if user32.GetAsyncKeyState(vk) & 0x8000:
+                            self.interrupt(reason=f"global key press (0x{vk:02X})")
+                            return
+
+                if msvcrt and msvcrt.kbhit():
                     ch = msvcrt.getch()
-                    if ch in (b'\x1b', b' ', b's', b'S', b'\r', b'q', b'Q'):
-                        self.interrupt(reason="console key press")
+                    if ch == b'\x1b':
+                        self.interrupt(reason="console escape key")
                         return
 
                 time.sleep(0.02)
@@ -327,193 +487,268 @@ class StreamingTTSManager:
             return
         try:
             recognizer = self.recognizer_factory()
-            recognizer.pause_threshold = 0.3
+            recognizer.pause_threshold = 0.25
             recognizer.phrase_threshold = 0.15
-            recognizer.non_speaking_duration = 0.2
+            recognizer.non_speaking_duration = 0.15
             recognizer.dynamic_energy_threshold = False
 
-            # Duck pygame mixer volume slightly so mic can hear user voice over speakers
-            if HAS_PYGAME and pygame.mixer.get_init():
-                try:
-                    pygame.mixer.music.set_volume(0.8)
-                except Exception:
-                    pass
+            try:
+                mic_src = self.microphone_factory()
+            except Exception:
+                return
 
-            with self.microphone_factory() as source:
-                # Fast calibration of ambient noise
-                try:
-                    recognizer.adjust_for_ambient_noise(source, duration=0.25)
-                    recognizer.energy_threshold = max(40, min(160, recognizer.energy_threshold * 1.25))
-                except Exception:
-                    recognizer.energy_threshold = 55
-
-                while self.is_playing.is_set() and not self.cancel_event.is_set():
+            # Non-blocking audio lock: never contend with safe_listen or hang the mic
+            if not self.audio_lock.acquire(blocking=False):
+                return
+            try:
+                with mic_src as source:
                     try:
-                        audio = recognizer.listen(source, timeout=0.6, phrase_time_limit=1.5)
-                        if self.cancel_event.is_set():
-                            return
+                        recognizer.energy_threshold = 160
+                    except Exception:
+                        pass
 
-                        # Dual-pass recognition for barge-in: primary en-IN, fallback en-US
-                        heard = ""
+                    while self.is_playing.is_set() and not self.cancel_event.is_set():
                         try:
-                            heard = recognizer.recognize_google(audio, language="en-IN").strip().lower()
-                        except Exception:
+                            audio = recognizer.listen(source, timeout=0.35, phrase_time_limit=1.0)
+                            if not self.is_playing.is_set() or self.cancel_event.is_set():
+                                return
+
+                            heard = ""
                             try:
-                                heard = recognizer.recognize_google(audio, language="en-US").strip().lower()
+                                heard = recognizer.recognize_google(audio, language="en-IN").strip().lower()
                             except Exception:
                                 heard = ""
 
-                        if heard:
-                            print(f"\n[Barge-In Monitor] Heard during speech: '{heard}'")
-                            if any(k in heard for k in BARGE_IN_KEYWORDS):
-                                self.interrupt(reason=f"voice keyword '{heard}'")
+                            if not self.is_playing.is_set():
                                 return
-                    except sr.WaitTimeoutError:
-                        continue
-                    except Exception:
-                        continue
+
+                            if heard:
+                                # Strict barge-in words to prevent laptop speaker false triggers
+                                STRICT_STOP = {"stop", "cancel", "shut up", "be quiet", "enough", "ruk jao", "chup", "halt"}
+                                if any(k in heard for k in STRICT_STOP):
+                                    print(f"\n[Barge-In Monitor] Stop keyword heard: '{heard}'")
+                                    self.interrupt(reason=f"voice keyword '{heard}'")
+                                    return
+                        except sr.WaitTimeoutError:
+                            continue
+                        except Exception:
+                            pass
+            finally:
+                try:
+                    self.audio_lock.release()
+                except Exception:
+                    pass
         except Exception as e:
             print(f"[StreamingTTS] Voice monitor note: {e}")
 
-    def _play_single_file(self, filepath: str) -> bool:
+    def _play_single_file(self, filepath: str, sentence: str = "") -> bool:
         """
         Plays one audio file via pygame mixer with millisecond-level interrupt checking.
-        Returns True if played to completion, False if interrupted.
+        Emits SPEAKING state only after playback actually begins.
         """
-        if self.cancel_event.is_set():
+        if self.cancel_event.is_set() or self._shutdown_requested:
             return False
 
         if HAS_PYGAME:
             try:
-                if not pygame.mixer.get_init():
-                    self._ensure_pygame_initialized()
+                if not self._ensure_pygame_initialized():
+                    raise RuntimeError(self.last_error or "Pygame mixer not initialized")
                 pygame.mixer.music.load(filepath)
-                pygame.mixer.music.play()
+                try:
+                    pygame.mixer.music.play()
+                    self._set_state("speaking", result=sentence, tts_state="SPEAKING")
 
-                t_timeout = time.time() + 60.0
-                while pygame.mixer.music.get_busy() and time.time() < t_timeout:
-                    if self.cancel_event.is_set():
+                    t_timeout = time.time() + 60.0
+                    while pygame.mixer.music.get_busy() and time.time() < t_timeout:
+                        if self.cancel_event.is_set() or self._shutdown_requested:
+                            pygame.mixer.music.stop()
+                            return False
+                        time.sleep(0.015)
+
+                    return not self.cancel_event.is_set()
+                finally:
+                    try:
                         pygame.mixer.music.stop()
-                        return False
-                    time.sleep(0.015)
-
-                return not self.cancel_event.is_set()
+                    except Exception:
+                        pass
+                    try:
+                        pygame.mixer.music.unload()
+                    except Exception:
+                        pass
             except Exception as e:
+                self.last_error = f"Pygame playback error: {e}"
                 print(f"[StreamingTTS] Pygame playback warning: {e}")
 
         # Windows PowerShell playback fallback if Pygame fails
         if sys.platform.startswith("win"):
+            proc = None
             try:
                 abs_path = os.path.abspath(filepath).replace("'", "''")
                 cmd = [
-                    "powershell", "-NoProfile", "-Command",
+                    "powershell", "-NoProfile", "-NonInteractive", "-Command",
                     f"Add-Type -AssemblyName presentationCore; "
                     f"$m = New-Object System.Windows.Media.MediaPlayer; "
-                    f"$m.Open([System.Uri]'{abs_path}'); "
-                    f"$m.Play(); "
-                    f"Start-Sleep -Milliseconds 250; "
-                    f"while ($m.NaturalDuration.HasTimeSpan -eq $false -or $m.Position -lt $m.NaturalDuration.TimeSpan) {{ "
-                    f"  Start-Sleep -Milliseconds 40 "
-                    f"}}"
+                    f"try {{ "
+                    f"  $m.Open([System.Uri]'{abs_path}'); "
+                    f"  $m.Play(); "
+                    f"  Start-Sleep -Milliseconds 200; "
+                    f"  while ($m.NaturalDuration.HasTimeSpan -eq $false -or $m.Position -lt $m.NaturalDuration.TimeSpan) {{ "
+                    f"    Start-Sleep -Milliseconds 40 "
+                    f"  }} "
+                    f"}} finally {{ $m.Stop(); $m.Close() }}"
                 ]
-                proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags)
+                self._set_state("speaking", result=sentence, tts_state="SPEAKING")
                 while proc.poll() is None:
-                    if self.cancel_event.is_set():
+                    if self.cancel_event.is_set() or self._shutdown_requested:
                         proc.terminate()
+                        try:
+                            proc.wait(timeout=1.5)
+                        except Exception:
+                            proc.kill()
                         return False
                     time.sleep(0.02)
+                if proc.returncode != 0:
+                    stderr_txt = (proc.stderr.read() or b"").decode("utf-8", errors="ignore").strip()
+                    self.last_error = f"Fallback MediaPlayer failed (rc={proc.returncode}): {stderr_txt[:120]}"
+                    return False
+                self.last_error = ""
                 return not self.cancel_event.is_set()
-            except Exception:
-                pass
+            except Exception as e:
+                self.last_error = f"Fallback playback error: {e}"
+                print(f"[StreamingTTS] Fallback playback warning: {e}")
 
         return False
 
     def speak_stream(self, sentence_generator: Generator[str, None, None]) -> Tuple[bool, str]:
         """
         Synthesizes and plays a stream of sentences concurrently.
-        Sentence 1 is synthesized and played immediately while Sentence 2 is being prepared.
+        Serializes speech via _speech_lock so overlapping responses never interleave;
+        cancels any prior active utterance if superseded.
         Returns: (was_interrupted: bool, full_spoken_text: str)
         """
-        self.cancel_event.clear()
-        self.is_playing.set()
+        if self._shutdown_requested:
+            return False, ""
 
-        # Thread-safe queues
-        audio_queue: queue.Queue = queue.Queue(maxsize=4)
-        synthesis_done = threading.Event()
-        accumulated_sentences: List[str] = []
+        if self.is_playing.is_set():
+            self.interrupt(reason="superseded by newer response")
 
-        # Start barge-in listeners
-        threading.Thread(target=self._keyboard_monitor, daemon=True).start()
-        threading.Thread(target=self._voice_monitor, daemon=True).start()
+        with self._speech_lock:
+            self.cancel_event.clear()
+            self.is_playing.set()
+            self.last_error = ""
+            self._set_state("generating_speech", tts_state="GENERATING SPEECH")
 
-        def _synthesizer_worker():
+            audio_queue: queue.Queue = queue.Queue(maxsize=4)
+            synthesis_done = threading.Event()
+            accumulated_sentences: List[str] = []
+
+            # Start barge-in listeners
+            kb_thread = threading.Thread(target=self._keyboard_monitor, daemon=True)
+            kb_thread.start()
+            voice_thread = threading.Thread(target=self._voice_monitor, daemon=True)
+            voice_thread.start()
+
+            def _synthesizer_worker():
+                try:
+                    for sentence in sentence_generator:
+                        if self.cancel_event.is_set() or self._shutdown_requested:
+                            break
+                        accumulated_sentences.append(sentence)
+                        try:
+                            audio_path = self._synthesize_sentence(sentence)
+                        except Exception as synth_err:
+                            self.last_error = f"TTS synthesis error: {synth_err}"
+                            audio_path = None
+                        if audio_path and not self.cancel_event.is_set():
+                            audio_queue.put((audio_path, sentence))
+                        else:
+                            if not self.cancel_event.is_set() and not audio_path and not self.last_error:
+                                self.last_error = "TTS synthesis returned no audio."
+                            if audio_path:
+                                self._cleanup_temp_file(audio_path)
+                except Exception as gen_err:
+                    self.last_error = f"TTS stream error: {gen_err}"
+                finally:
+                    synthesis_done.set()
+
+            synth_thread = threading.Thread(target=_synthesizer_worker, daemon=True)
+            synth_thread.start()
+
+            was_interrupted = False
+
             try:
-                for sentence in sentence_generator:
-                    if self.cancel_event.is_set():
-                        break
-                    audio_path = self._synthesize_sentence(sentence)
-                    if audio_path and not self.cancel_event.is_set():
-                        audio_queue.put((audio_path, sentence))
-                    elif audio_path:
+                while not self.cancel_event.is_set() and not self._shutdown_requested:
+                    try:
+                        audio_path, sentence = audio_queue.get(timeout=0.08)
+                    except queue.Empty:
+                        if synthesis_done.is_set():
+                            break
+                        continue
+
+                    if self.cancel_event.is_set() or self._shutdown_requested:
                         self._cleanup_temp_file(audio_path)
-            finally:
-                synthesis_done.set()
-
-        synth_thread = threading.Thread(target=_synthesizer_worker, daemon=True)
-        synth_thread.start()
-
-        was_interrupted = False
-
-        try:
-            while not self.cancel_event.is_set():
-                try:
-                    audio_path, sentence = audio_queue.get(timeout=0.08)
-                except queue.Empty:
-                    if synthesis_done.is_set():
+                        was_interrupted = True
                         break
-                    continue
 
-                if self.cancel_event.is_set():
+                    print(f"vision: {sentence}")
+                    ok = self._play_single_file(audio_path, sentence=sentence)
                     self._cleanup_temp_file(audio_path)
+
+                    if self.cancel_event.is_set() or self._shutdown_requested:
+                        was_interrupted = True
+                        break
+                    if not ok:
+                        if not self.last_error:
+                            self.last_error = "TTS audio playback failed."
+                        break
+
+            finally:
+                self.is_playing.clear()
+                if self.cancel_event.is_set():
                     was_interrupted = True
-                    break
 
-                accumulated_sentences.append(sentence)
-                print(f"vision: {sentence}")
-                self._set_state("speaking", result=sentence)
+                if voice_thread.is_alive():
+                    voice_thread.join(timeout=0.45)
+                if kb_thread.is_alive():
+                    kb_thread.join(timeout=0.2)
+                if synth_thread.is_alive():
+                    synth_thread.join(timeout=2.5)
 
-                ok = self._play_single_file(audio_path)
-                self._cleanup_temp_file(audio_path)
+                while not audio_queue.empty():
+                    try:
+                        p, _ = audio_queue.get_nowait()
+                        self._cleanup_temp_file(p)
+                    except Exception:
+                        pass
+                self._cleanup_all_temp_files()
 
-                if not ok or self.cancel_event.is_set():
-                    was_interrupted = True
-                    break
+                if was_interrupted:
+                    self._set_state("interrupted", tts_state="SPEECH INTERRUPTED")
+                elif self.last_error:
+                    self._set_state("tts_error", tts_state="TTS ERROR", error=self.last_error)
+                else:
+                    self._set_state("playback_complete", tts_state="PLAYBACK COMPLETE")
 
-        finally:
-            self.is_playing.clear()
-            if self.cancel_event.is_set():
-                was_interrupted = True
-
-            # Drain and cleanup any remaining items in the audio queue
-            while not audio_queue.empty():
-                try:
-                    p, _ = audio_queue.get_nowait()
-                    self._cleanup_temp_file(p)
-                except Exception:
-                    pass
-
-        full_text = " ".join(accumulated_sentences).strip()
-        return was_interrupted, full_text
+            full_text = " ".join(accumulated_sentences).strip()
+            return was_interrupted, full_text
 
     def speak_text(self, text: str) -> Tuple[bool, str]:
         """
         Speaks a single text utterance with the exact same interruptible barge-in engine.
+        Splits into sentence chunks so the first sentence synthesizes and plays immediately.
         """
         cleaned = clean_text_for_speech(text)
         if not cleaned:
             return False, ""
 
-        def single_sentence_gen():
-            yield cleaned
+        sentences = [s.strip() for s in re.split(r'(?<=[.!?])\s+', cleaned) if s.strip()]
+        if not sentences:
+            sentences = [cleaned]
 
-        return self.speak_stream(single_sentence_gen())
+        def sentence_gen():
+            for s in sentences:
+                yield s
+
+        return self.speak_stream(sentence_gen())

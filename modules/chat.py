@@ -102,14 +102,16 @@ def prepare_chat_messages(user_prompt: str,
     user_name = memory.get("name", "") if isinstance(memory, dict) else ""
     notes = memory.get("notes", []) if isinstance(memory, dict) else []
 
-    # Pull permanent user memory from SQLite
+    # Pull relevant permanent user memory from authoritative SQLite store
+    mem_prompt = ""
     try:
         from modules.memory_db import get_memory, build_memory_context_prompt
         db_name = get_memory("user_name", "personal")
         if db_name:
             user_name = db_name
-        mem_prompt = build_memory_context_prompt()
-    except Exception:
+        mem_prompt = build_memory_context_prompt(query=user_prompt, limit=6)
+    except Exception as e:
+        print(f"[Chat Memory Warning] Retrieval failed, continuing chat: {e}")
         mem_prompt = ""
 
     system_prompt = build_system_prompt(
@@ -136,7 +138,20 @@ def prepare_chat_messages(user_prompt: str,
                 messages.append({"role": "assistant", "content": v})
                 turns_injected += 1
 
-    # 2. If context turns were empty, fallback to persistent memory conversation history
+    # 2. If context turns were empty (e.g. after restart), restore from SQLite conversation_turns, then legacy JSON
+    if turns_injected == 0:
+        try:
+            from modules.memory_db import get_recent_turns
+            db_turns = get_recent_turns(limit=6)
+            for t in db_turns:
+                role = t.get("role", "")
+                content = str(t.get("content", "")).strip()
+                if role in ("user", "assistant") and content:
+                    messages.append({"role": role, "content": content})
+                    turns_injected += 1
+        except Exception:
+            pass
+
     if turns_injected == 0 and isinstance(memory, dict):
         hist = memory.get("last_conversation", [])
         for item in hist[-4:]:
@@ -154,10 +169,12 @@ def stream_ollama_tokens(ollama_client: Any,
                          model_name: str,
                          messages: List[Dict[str, str]],
                          cancel_event: Optional[threading.Event] = None,
-                         max_tokens: int = 350) -> Generator[str, None, None]:
+                         max_tokens: int = 350,
+                         error_out: Optional[Dict[str, str]] = None) -> Generator[str, None, None]:
     """
     Streams tokens from local Ollama chat API.
     Terminates immediately if cancel_event is set.
+    Populates error_out (if provided) with {'type': ..., 'message': ...} on failure.
     """
     try:
         response_stream = ollama_client.chat(
@@ -178,11 +195,26 @@ def stream_ollama_tokens(ollama_client: Any,
                 yield content
 
     except Exception as e:
-        if not cancel_event.is_set():
-            err_msg = str(e).lower()
-            if "not found" in err_msg:
-                yield f"Sir, the model {model_name} is not downloaded yet. Please run ollama pull {model_name} in your terminal."
-            elif "connection" in err_msg or "failed to connect" in err_msg or "winerror 10013" in err_msg:
-                yield "Sir, I cannot reach the local Ollama service. Please make sure Ollama is running."
-            else:
-                yield f"Sir, I encountered an error communicating with Ollama: {e}"
+        if cancel_event is not None and cancel_event.is_set():
+            return
+        err_msg = str(e)
+        err_lower = err_msg.lower()
+        if "not found" in err_lower or "404" in err_lower:
+            kind = "model_unavailable"
+            friendly = f"Ollama model '{model_name}' is not installed. Run: ollama pull {model_name}"
+        elif "timed out" in err_lower or "timeout" in err_lower:
+            kind = "timeout"
+            friendly = f"Ollama inference timed out while generating with '{model_name}'."
+        elif ("connection" in err_lower or "failed to connect" in err_lower
+              or "10061" in err_lower or "10013" in err_lower or "refused" in err_lower):
+            kind = "connection_error"
+            friendly = "Cannot connect to local Ollama server at 127.0.0.1:11434. Ensure Ollama is running."
+        else:
+            kind = "error"
+            friendly = f"Ollama error: {err_msg}"
+
+        if error_out is not None:
+            error_out["type"] = kind
+            error_out["message"] = friendly
+        else:
+            yield friendly

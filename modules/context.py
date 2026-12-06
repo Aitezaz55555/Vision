@@ -17,6 +17,7 @@ class ConversationContext:
         self.last_site: Optional[str] = None
         self.last_search_platform: Optional[str] = "google"
         self.last_search_query: Optional[str] = None
+        self.last_search_results: list = []
         self.last_folder: Optional[str] = None
         self.last_file: Optional[str] = None
         self.last_spoken_reply: Optional[str] = None

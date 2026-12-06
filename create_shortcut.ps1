@@ -32,16 +32,21 @@ try {
     $customIcon = Join-Path $scriptDir "assets\vision.ico"
     $wscriptExe = Join-Path $env:SystemRoot "System32\wscript.exe"
 
-    # 2. Locate user's Desktop directory
+    # 2. Resolve the actual Windows Shell Desktop first (OneDrive may redirect it).
+    $wshShell = New-Object -ComObject WScript.Shell
     $desktopDir = $DestinationDir
     if (-not $desktopDir) {
-        # Try Registry User Shell Folders first (handles OneDrive desktop redirection accurately)
         try {
+            $desktopDir = $wshShell.SpecialFolders("Desktop")
+        } catch {}
+
+        # Try Registry User Shell Folders first (handles OneDrive desktop redirection accurately)
+        if (-not $desktopDir) { try {
             $regPath = Get-ItemPropertyValue -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders" -Name "Desktop" -ErrorAction SilentlyContinue
             if ($regPath) {
                 $desktopDir = [System.Environment]::ExpandEnvironmentVariables($regPath)
             }
-        } catch {}
+        } catch {} }
 
         # Fallback to .NET SpecialFolder
         if (-not $desktopDir) {
@@ -65,29 +70,22 @@ try {
 
     $shortcutPath = Join-Path $desktopDir "VISION AI.lnk"
 
-    # 3. Create WScript.Shell COM Object
-    $wshShell = New-Object -ComObject WScript.Shell
+    # 3. Create the shortcut in the resolved Desktop directory.
     $shortcut = $wshShell.CreateShortcut($shortcutPath)
 
     $pythonwExe = Join-Path $scriptDir ".venv\Scripts\pythonw.exe"
     if (-not (Test-Path $pythonwExe)) {
         $pythonwExe = Join-Path $scriptDir ".venv\pythonw.exe"
     }
-    if (-not (Test-Path $pythonwExe) -and $env:USERPROFILE) {
-        $downloadsCandidate = Join-Path $env:USERPROFILE "Downloads\Vision\.venv\Scripts\pythonw.exe"
-        if (Test-Path $downloadsCandidate) {
-            $pythonwExe = $downloadsCandidate
-        }
-    }
     $visionScript = Join-Path $scriptDir "vision.py"
 
-    # 4. Configure Shortcut properties (Direct windowless launch without console flash)
-    if ((Test-Path $pythonwExe) -and (Test-Path $visionScript)) {
-        $shortcut.TargetPath = $pythonwExe
-        $shortcut.Arguments = "`"$visionScript`""
-    } elseif (Test-Path $vbsLauncher) {
+    # 4. Route silent desktop launches through the VBS environment and logging setup.
+    if (Test-Path $vbsLauncher) {
         $shortcut.TargetPath = $wscriptExe
         $shortcut.Arguments = "`"$vbsLauncher`""
+    } elseif ((Test-Path $pythonwExe) -and (Test-Path $visionScript)) {
+        $shortcut.TargetPath = $pythonwExe
+        $shortcut.Arguments = "`"$visionScript`""
     } else {
         $shortcut.TargetPath = $targetBatch
     }
@@ -107,12 +105,12 @@ try {
     $localShortcutPath = Join-Path $scriptDir "VISION AI.lnk"
     try {
         $localShortcut = $wshShell.CreateShortcut($localShortcutPath)
-        if ((Test-Path $pythonwExe) -and (Test-Path $visionScript)) {
-            $localShortcut.TargetPath = $pythonwExe
-            $localShortcut.Arguments = "`"$visionScript`""
-        } elseif (Test-Path $vbsLauncher) {
+        if (Test-Path $vbsLauncher) {
             $localShortcut.TargetPath = $wscriptExe
             $localShortcut.Arguments = "`"$vbsLauncher`""
+        } elseif ((Test-Path $pythonwExe) -and (Test-Path $visionScript)) {
+            $localShortcut.TargetPath = $pythonwExe
+            $localShortcut.Arguments = "`"$visionScript`""
         } else {
             $localShortcut.TargetPath = $targetBatch
         }

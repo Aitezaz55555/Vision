@@ -12,17 +12,26 @@ import urllib.request
 if sys.platform == "win32":
     try:
         import ctypes
+        from ctypes import wintypes
         # Suppress OS-level Bad Image and Critical Error modal dialogs so Python handles them cleanly
         flags = 0x0001 | 0x0002 | 0x8000
         ctypes.windll.kernel32.SetErrorMode(flags)
         try:
-            ctypes.windll.kernel32.SetThreadErrorMode(flags, None)
+            ctypes.windll.kernel32.SetThreadErrorMode.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+            ctypes.windll.kernel32.SetThreadErrorMode.restype = wintypes.BOOL
+            old_m = wintypes.DWORD()
+            ctypes.windll.kernel32.SetThreadErrorMode(flags, ctypes.byref(old_m))
         except Exception:
             pass
     except Exception:
         pass
 
 os.environ.setdefault("MPLCONFIGDIR", os.path.join(tempfile.gettempdir(), "matplotlib"))
+
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 import cv2
 import numpy as np
@@ -50,6 +59,23 @@ C_MID = (255, 160, 45)
 C_DEEP = (215, 95, 20)
 C_TEXT = (255, 235, 140)
 C_WHITE = (255, 250, 235)
+C_VIOLET = (235, 115, 155)
+
+_SYS_TELEM = {"t": 0.0, "cpu": 0.0, "ram": 0.0}
+
+
+def _get_system_telemetry():
+    """Sample real CPU and RAM usage at 1 Hz (cached, zero render-loop overhead)."""
+    now = time.time()
+    if now - _SYS_TELEM["t"] >= 1.0:
+        _SYS_TELEM["t"] = now
+        try:
+            import psutil
+            _SYS_TELEM["cpu"] = psutil.cpu_percent(interval=None)
+            _SYS_TELEM["ram"] = psutil.virtual_memory().percent
+        except Exception:
+            pass
+    return _SYS_TELEM["cpu"], _SYS_TELEM["ram"]
 
 import json
 
@@ -378,15 +404,16 @@ def draw_title(layer, glow, t):
 
 
 def draw_status_panel(layer, glow, t):
-    """Draws sleek sci-fi HUD status bar at bottom showing state, recognized speech, and results."""
+    """Draws sleek sci-fi HUD status bar in top subheader showing state, recognized speech, and results without colliding with bottom console."""
     info = get_vision_state_info()
     st = str(info.get("state", "idle")).lower()
 
     state_labels = {
         "idle": "STANDBY // READY",
-        "monitoring": "STANDBY // CLAP TO ACTIVATE",
+        "monitoring": "STANDBY // CLAP OR SAY 'HEY VISION'",
         "sleep": "SLEEP MODE // CLAP TO WAKE",
         "clap_detected": "CLAP DETECTED // ACTIVATING",
+        "wake_word_detected": "WAKE PHRASE // ACTIVATING",
         "activating": "VISION ONLINE // SYSTEMS OPTIMAL",
         "listening": "LISTENING // CONVERSATION ACTIVE",
         "dictation": "DICTATION MODE // RECORDING SPEECH",
@@ -398,6 +425,7 @@ def draw_status_panel(layer, glow, t):
         "executing": "EXECUTING TASK...",
         "speaking": "VISION SPEAKING...",
         "interrupted": "SPEECH INTERRUPTED // READY",
+        "mic_error": "MICROPHONE UNAVAILABLE",
         "error": "SYSTEM NOTICE",
     }
     status_text = state_labels.get(st, f"STATUS: {st.upper()}")
@@ -405,38 +433,81 @@ def draw_status_panel(layer, glow, t):
     if gesture_st:
         status_text = f"{status_text}  //  {gesture_st}"
 
-    pulse = 0.82 + 0.18 * math.sin(t * 3.5 if st in ("listening", "speaking", "generating", "clap_detected") else t * 1.5)
-    fs = 0.52 * K
-    th = max(1, int(1.5 * K))
+    pulse = 0.82 + 0.18 * math.sin(t * 3.5 if st in ("listening", "speaking", "generating", "clap_detected", "searching") else t * 1.5)
+    fs = 0.44 * K
+    th = max(1, int(1.2 * K))
 
-    # Center position near bottom
+    # Center position in top subheader (below VISION title)
     (tw, tht), _ = cv2.getTextSize(status_text, cv2.FONT_HERSHEY_SIMPLEX, fs, th)
     x0 = int(W / 2 - tw / 2)
-    y0 = int(H - 34 * K)
+    y0 = int(74 * K)
 
-    # Glowing status badge
+    badge_col = (70, 85, 255) if "error" in st else (C_VIOLET if st in ("searching", "generating", "processing") else C_BRIGHT)
     cv2.putText(glow, status_text, (x0, y0), cv2.FONT_HERSHEY_SIMPLEX, fs,
-                col(C_BRIGHT, 1.2 * pulse), th + max(2, int(2 * K)), cv2.LINE_AA)
+                col(badge_col, 0.9 * pulse), th + max(2, int(2 * K)), cv2.LINE_AA)
     cv2.putText(layer, status_text, (x0, y0), cv2.FONT_HERSHEY_SIMPLEX, fs,
-                col(mix(C_BRIGHT, C_WHITE, 0.65), pulse), th, cv2.LINE_AA)
+                col(mix(badge_col, C_WHITE, 0.65), pulse), th, cv2.LINE_AA)
 
-    # Corner brackets around status
-    bw = tw + int(36 * K)
+    bw = tw + int(32 * K)
     bx1, bx2 = int(W / 2 - bw / 2), int(W / 2 + bw / 2)
     by = y0 - tht // 2
-    cv2.line(layer, (bx1, by - 6), (bx1, by + 6), col(C_BRIGHT, pulse), 1, cv2.LINE_AA)
-    cv2.line(layer, (bx2, by - 6), (bx2, by + 6), col(C_BRIGHT, pulse), 1, cv2.LINE_AA)
+    cv2.line(layer, (bx1, by - 5), (bx1, by + 5), col(badge_col, pulse), 1, cv2.LINE_AA)
+    cv2.line(layer, (bx2, by - 5), (bx2, by + 5), col(badge_col, pulse), 1, cv2.LINE_AA)
 
-    # If recent command was recognized, display above status
     heard_text = info.get("text", "").strip()
     if heard_text and (time.time() - info.get("timestamp", 0) < 15.0):
-        h_fs = 0.44 * K
-        sub_text = f'"{heard_text[:65]}"'
+        h_fs = 0.38 * K
+        sub_text = f'"{heard_text[:64]}"'
         (stw, stht), _ = cv2.getTextSize(sub_text, cv2.FONT_HERSHEY_SIMPLEX, h_fs, 1)
         sx0 = int(W / 2 - stw / 2)
-        sy0 = y0 - int(22 * K)
+        sy0 = y0 + int(18 * K)
         cv2.putText(layer, sub_text, (sx0, sy0), cv2.FONT_HERSHEY_SIMPLEX, h_fs,
                     col(C_TEXT, 0.85), 1, cv2.LINE_AA)
+
+
+def draw_system_telemetry_panel(img, K, telemetry=None):
+    """Top-right glassmorphic telemetry card showing genuine clock, CPU, RAM, Mic, and Optics status."""
+    pw = int(205 * K)
+    ph = int(96 * K)
+    if pw < 110 or W < pw * 3:
+        return
+    x2 = W - int(22 * K)
+    x1 = x2 - pw
+    y1 = int(22 * K)
+    y2 = y1 + ph
+    r = int(8 * K)
+
+    overlay = img.copy()
+    draw_rounded_rect(overlay, x1, y1, x2, y2, (10, 14, 24), r, -1)
+    cv2.addWeighted(overlay, 0.72, img, 0.28, 0, img)
+    draw_rounded_rect(img, x1, y1, x2, y2, col(C_MID, 0.45), r, 1)
+    cv2.line(img, (x1 + r, y1 + 1), (x2 - r, y1 + 1), col(C_BRIGHT, 0.55), 1)
+
+    now_dt = time.localtime()
+    t_str = time.strftime("%H:%M:%S", now_dt)
+    d_str = time.strftime("%a %d %b", now_dt).upper()
+    cpu_pct, ram_pct = _get_system_telemetry()
+
+    info = get_vision_state_info()
+    mic_raw = str(info.get("mic_state", "STANDBY")).upper()[:18]
+    cam_ok = getattr(telemetry, "camera_ok", False) if telemetry else False
+    mp_ok = getattr(telemetry, "mediapipe_ok", False) if telemetry else False
+    optics_txt = f"ACTIVE ({telemetry.fps:.0f}FPS)" if (cam_ok and mp_ok) else ("CAM ONLY" if cam_ok else "OFFLINE")
+
+    px = x1 + int(10 * K)
+    fs_hdr = 0.36 * K
+    fs_row = 0.31 * K
+    cv2.putText(img, t_str, (px, y1 + int(20 * K)), cv2.FONT_HERSHEY_SIMPLEX, fs_hdr, col(C_WHITE, 0.95), 1, cv2.LINE_AA)
+    cv2.putText(img, d_str, (x2 - int(76 * K), y1 + int(20 * K)), cv2.FONT_HERSHEY_SIMPLEX, fs_row, col(C_TEXT, 0.80), 1, cv2.LINE_AA)
+    cv2.line(img, (px, y1 + int(27 * K)), (x2 - int(10 * K), y1 + int(27 * K)), col(C_MID, 0.30), 1)
+
+    cv2.putText(img, f"CPU {cpu_pct:4.0f}%   RAM {ram_pct:4.0f}%", (px, y1 + int(44 * K)),
+                cv2.FONT_HERSHEY_SIMPLEX, fs_row, col(C_BRIGHT, 0.90), 1, cv2.LINE_AA)
+    cv2.putText(img, f"MIC: {mic_raw}", (px, y1 + int(62 * K)),
+                cv2.FONT_HERSHEY_SIMPLEX, fs_row, col(C_TEXT, 0.85), 1, cv2.LINE_AA)
+    opt_col = (0, 230, 170) if (cam_ok and mp_ok) else col(C_MID, 0.85)
+    cv2.putText(img, f"OPTICS: {optics_txt}", (px, y1 + int(80 * K)),
+                cv2.FONT_HERSHEY_SIMPLEX, fs_row, opt_col, 1, cv2.LINE_AA)
 
 
 _BG = {}
@@ -449,13 +520,21 @@ def get_bg(k=0.0):
         d = np.sqrt(((xx - W / 2) / (W / 2)) ** 2 + ((yy - H / 2) / (H / 2)) ** 2)
         g = np.clip(1.0 - d * 0.85, 0, 1) ** 2
         blue = np.zeros((H, W, 3), np.uint8)
-        blue[..., 0] = (g * 36 + 3).astype(np.uint8)
-        blue[..., 1] = (g * 13 + 1).astype(np.uint8)
-        blue[..., 2] = (g * 2).astype(np.uint8)
+        blue[..., 0] = (g * 34 + 4).astype(np.uint8)
+        blue[..., 1] = (g * 12 + 2).astype(np.uint8)
+        blue[..., 2] = (g * 4 + 1).astype(np.uint8)
         red = np.zeros((H, W, 3), np.uint8)
-        red[..., 0] = (g * 2).astype(np.uint8)
+        red[..., 0] = (g * 3 + 1).astype(np.uint8)
         red[..., 1] = (g * 5 + 1).astype(np.uint8)
-        red[..., 2] = (g * 34 + 3).astype(np.uint8)
+        red[..., 2] = (g * 34 + 4).astype(np.uint8)
+        # Pre-bake subtle scanline and HUD corner brackets at zero per-frame cost
+        for arr, bcol in ((blue, (140, 95, 35)), (red, (40, 45, 145))):
+            arr[::4] = (arr[::4].astype(np.float32) * 0.92).astype(np.uint8)
+            m = max(12, int(14 * K))
+            ln = max(18, int(28 * K))
+            for cx, cy, sx, sy in ((m, m, 1, 1), (W - m, m, -1, 1), (m, H - m, 1, -1), (W - m, H - m, -1, -1)):
+                cv2.line(arr, (cx, cy), (cx + sx * ln, cy), bcol, 1, cv2.LINE_AA)
+                cv2.line(arr, (cx, cy), (cx, cy + sy * ln), bcol, 1, cv2.LINE_AA)
         _BG.clear()
         _BG[key] = (blue, red)
     blue, red = _BG[key]
@@ -485,9 +564,18 @@ def draw_fingertip_beacons(layer, glow, fingertips, center, K):
             cv2.line(layer, (fx, fy), center, col(C_MID, 0.22), 1, cv2.LINE_AA)
 
 
-def draw_camera_pip(img, preview_frame, K):
-    """Draws a sleek semi-transparent sci-fi tracking HUD box in top-left corner."""
-    if preview_frame is None or not S.get("show_camera", True):
+def draw_camera_pip(img, preview_frame, K, telemetry=None):
+    """Draws a sleek semi-transparent sci-fi tracking HUD box in top-left corner (or truthful camera status)."""
+    if not S.get("show_camera", True):
+        return
+    x1, y1 = int(24 * K), int(24 * K)
+    if preview_frame is None:
+        if telemetry is not None and not getattr(telemetry, "camera_ok", True):
+            status_lbl = getattr(telemetry, "status_label", "CAMERA UNAVAILABLE")
+            cv2.rectangle(img, (x1, y1), (x1 + int(220 * K), y1 + int(26 * K)), col(C_DEEP, 0.7), -1)
+            cv2.rectangle(img, (x1, y1), (x1 + int(220 * K), y1 + int(26 * K)), (40, 60, 220), 1, cv2.LINE_AA)
+            cv2.putText(img, f"OPTICS // {status_lbl}", (x1 + 6, y1 + int(17 * K)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.32 * K, (140, 170, 255), 1, cv2.LINE_AA)
         return
     pip_w = int(170 * K)
     pip_h = int(128 * K)
@@ -495,12 +583,73 @@ def draw_camera_pip(img, preview_frame, K):
         return
     small_cam = cv2.resize(preview_frame, (pip_w, pip_h), interpolation=cv2.INTER_AREA)
     tinted = (small_cam.astype(np.float32) * [1.1, 0.9, 0.6]).clip(0, 255).astype(np.uint8)
-    x1, y1 = int(24 * K), int(24 * K)
     x2, y2 = x1 + pip_w, y1 + pip_h
     img[y1:y2, x1:x2] = cv2.addWeighted(img[y1:y2, x1:x2], 0.35, tinted, 0.65, 0)
     cv2.rectangle(img, (x1, y1), (x2, y2), C_MID, 1, cv2.LINE_AA)
-    lbl = "HAND OPTICS // ACTIVE (C: toggle)"
+    fps_txt = f" {telemetry.fps:.0f}FPS" if telemetry and getattr(telemetry, "fps", 0) > 0 else ""
+    lbl = f"HAND OPTICS{fps_txt} (C: toggle)"
     cv2.putText(img, lbl, (x1 + 4, y1 - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.30 * K, C_BRIGHT, 1, cv2.LINE_AA)
+
+
+def apply_hand_telemetry_to_hud(telemetry, state_dict, w, h, dt, now, particle_system=None, last_burst_time=0.0):
+    """Apply hand tracking telemetry to holographic state smoothly; returns updated last_burst_time."""
+    if telemetry.hands_count > 0:
+        state_dict["gesture_label"] = telemetry.active_gesture if telemetry.active_gesture != "NONE" else f"{telemetry.hands_count} HAND(S)"
+
+        # Smooth palm roll/tilt
+        target_roll = -telemetry.hand_roll * 0.8
+        state_dict["roll"] += (target_roll - state_dict["roll"]) * min(1.0, dt * 5.0)
+
+        # Hologram translation tracking primary palm position
+        if telemetry.palm_points:
+            px, py, _ = telemetry.palm_points[0]
+            state_dict["target_offset_x"] = (px - 0.5) * w * 0.45
+            state_dict["target_offset_y"] = (py - 0.5) * h * 0.45
+
+        # Hand proximity -> smooth subtle zoom response
+        if telemetry.hands_count == 1 and telemetry.hand_depth > 0.02:
+            prox_zoom = clampz(0.82 + telemetry.hand_depth * 1.55)
+            state_dict["zoom_t"] += (prox_zoom - state_dict["zoom_t"]) * min(1.0, dt * 3.0)
+
+        # Two-hand pinch zoom
+        if abs(telemetry.zoom_factor - 1.0) > 1e-4:
+            state_dict["zoom_t"] = clampz(state_dict["zoom_t"] * telemetry.zoom_factor)
+
+        # Closed fist -> focus/lock (damp rotation smoothly)
+        if telemetry.active_gesture == "CLOSED_FIST":
+            state_dict["vyaw"] *= max(0.0, 1.0 - dt * 6.0)
+            state_dict["vpitch"] *= max(0.0, 1.0 - dt * 6.0)
+
+        # Open palm burst
+        if telemetry.active_gesture in ("OPEN_PALM", "DUAL_OPEN_PALMS"):
+            if particle_system is not None and now - last_burst_time > 0.45:
+                particle_system.trigger_burst(0.85)
+                last_burst_time = now
+
+        # Discrete debounced gesture events
+        cx = w / 2 + state_dict["offset_x"]
+        cy = h / 2 + state_dict["offset_y"]
+        if telemetry.gesture_event == "SWIPE_RIGHT":
+            state_dict["vyaw"] += 3.5
+            if particle_system is not None:
+                particle_system.trigger_ripple(cx, cy, max_radius=320.0, color=(255, 235, 140))
+        elif telemetry.gesture_event == "SWIPE_LEFT":
+            state_dict["vyaw"] -= 3.5
+            if particle_system is not None:
+                particle_system.trigger_ripple(cx, cy, max_radius=320.0, color=(140, 235, 255))
+        elif telemetry.gesture_event == "PINCH_SELECT" and particle_system is not None:
+            px_s = int(telemetry.pinch_point[0] * w) if telemetry.pinch_point else cx
+            py_s = int(telemetry.pinch_point[1] * h) if telemetry.pinch_point else cy
+            particle_system.trigger_ripple(px_s, py_s, max_radius=180.0, color=(0, 230, 255))
+        elif telemetry.gesture_event == "TWO_FINGER_PULSE" and particle_system is not None:
+            particle_system.trigger_ripple(cx, cy, max_radius=240.0, color=(255, 220, 110))
+    else:
+        state_dict["gesture_label"] = ""
+        state_dict["target_offset_x"] = 0.0
+        state_dict["target_offset_y"] = 0.0
+        state_dict["roll"] += (0.0 - state_dict["roll"]) * min(1.0, dt * 4.0)
+        state_dict["zoom_t"] += (1.0 - state_dict["zoom_t"]) * min(1.0, dt * 2.5)
+    return last_burst_time
 
 
 def render(yaw, pitch, zoom, t, particle_system=None, telemetry=None):
@@ -656,6 +805,29 @@ def render(yaw, pitch, zoom, t, particle_system=None, telemetry=None):
     if telemetry and telemetry.fingertip_points:
         draw_fingertip_beacons(layer, glow_layer, telemetry.fingertip_points, center, K)
 
+    # Holographic pointer for INDEX_POINT gesture (interpolated for 60 FPS glide)
+    if telemetry and getattr(telemetry, "active_gesture", "") == "INDEX_POINT" and getattr(telemetry, "pointer_point", None):
+        raw_px, raw_py = telemetry.pointer_point[0] * W, telemetry.pointer_point[1] * H
+        if S.get("ptr_x") is None:
+            S["ptr_x"], S["ptr_y"] = raw_px, raw_py
+        else:
+            S["ptr_x"] += (raw_px - S["ptr_x"]) * 0.45
+            S["ptr_y"] += (raw_py - S["ptr_y"]) * 0.45
+        px_pt = (int(S["ptr_x"]), int(S["ptr_y"]))
+        r_ptr = max(8, int(12 * K))
+        cv2.circle(glow_layer, px_pt, r_ptr + 2, col(C_BRIGHT, 1.1), max(2, int(2 * K)), cv2.LINE_AA)
+        cv2.circle(layer, px_pt, r_ptr, C_WHITE, 1, cv2.LINE_AA)
+        cv2.circle(layer, px_pt, max(2, int(3 * K)), C_BRIGHT, -1, cv2.LINE_AA)
+    else:
+        S["ptr_x"] = S["ptr_y"] = None
+
+    # Pinch selection reticle
+    if telemetry and getattr(telemetry, "active_gesture", "") == "PINCH" and getattr(telemetry, "pinch_point", None):
+        pc_pt = (int(telemetry.pinch_point[0] * W), int(telemetry.pinch_point[1] * H))
+        r_pin = max(6, int(10 * K))
+        cv2.circle(glow_layer, pc_pt, r_pin + 3, (0, 215, 255), max(2, int(2 * K)), cv2.LINE_AA)
+        cv2.circle(layer, pc_pt, r_pin, (255, 255, 255), 1, cv2.LINE_AA)
+
     # Special two-fingers focused beam
     if telemetry and telemetry.active_gesture == "TWO_FINGERS" and len(telemetry.fingertip_points) >= 2:
         p1 = (int(telemetry.fingertip_points[0][0] * W), int(telemetry.fingertip_points[0][1] * H))
@@ -672,26 +844,28 @@ def render(yaw, pitch, zoom, t, particle_system=None, telemetry=None):
         mid = ((p1[0] + p2[0]) // 2, (p1[1] + p2[1]) // 2)
         cv2.circle(glow_layer, mid, int(45 * K), C_BRIGHT, max(3, int(3 * K)), cv2.LINE_AA)
 
-    # HUD arcs around the sphere
+    # HUD arcs around the sphere (state-reactive outer accent arc)
     draw_hud(layer, glow_layer, center, cs[0], t, zoom)
+    st_cur = str(get_vision_state_info().get("state", "idle")).lower()
+    if st_cur in ("processing", "searching", "generating", "thinking", "understanding"):
+        r_act = int(max(30, cs[0] * 1.18))
+        a_act = (t * 140) % 360
+        cv2.ellipse(glow_layer, center, (r_act, r_act), 0, a_act, a_act + 80, C_VIOLET, max(2, int(2 * K)), cv2.LINE_AA)
+        cv2.ellipse(layer, center, (r_act, r_act), 0, a_act, a_act + 80, C_WHITE, 1, cv2.LINE_AA)
+
     draw_title(layer, glow_layer, t)
     draw_status_panel(layer, glow_layer, t)
 
-    # ---- bloom ----
-    src = cv2.addWeighted(glow_layer, 1.0, layer, 0.45, 0)
-    small = cv2.resize(src, (W // 3, H // 3), interpolation=cv2.INTER_AREA)
-    tight = cv2.GaussianBlur(small, (0, 0), 1.2 * K)    # bright edge bloom
-    middle = cv2.GaussianBlur(small, (0, 0), 3.7 * K)   # luminous local halo
-    wide = cv2.GaussianBlur(small, (0, 0), 9.5 * K)     # soft atmospheric glow
+    # ---- fast 2-pass bloom on 1/4 resolution ----
+    src = cv2.addWeighted(glow_layer, 1.0, layer, 0.42, 0)
+    small = cv2.resize(src, (max(1, W // 4), max(1, H // 4)), interpolation=cv2.INTER_AREA)
+    tight = cv2.GaussianBlur(small, (0, 0), max(0.8, 1.15 * K))
+    wide = cv2.GaussianBlur(small, (0, 0), max(1.5, 4.2 * K))
     gk = GLOW[0]
-    bloom = cv2.addWeighted(tight, 0.95 * gk, middle, 1.15 * gk, 0)
-    bloom = cv2.addWeighted(bloom, 1.0, wide, 0.9 * gk, 0)
+    bloom = cv2.addWeighted(tight, 1.05 * gk, wide, 1.10 * gk, 0)
     glow = cv2.resize(bloom, (W, H), interpolation=cv2.INTER_LINEAR)
-    out = cv2.addWeighted(layer, 1.18, glow, 0.66, 0)
+    out = cv2.addWeighted(layer, 1.15, glow, 0.62, 0)
     out = cv2.add(out, get_bg(RED_K[0]))
-    out[::4] = (out[::4] * 0.94).astype(np.uint8)       # very faint scanlines
-    if random.random() < 0.05:                          # slight hologram flicker
-        out = cv2.convertScaleAbs(out, alpha=0.93)
     return out
 
 
@@ -745,6 +919,8 @@ def press(name):
 
 
 DATA_USER_QUERY = os.path.join(SCRIPT_DIR, "data", "user_query.json")
+DATA_REQUESTS_DIR = os.path.join(SCRIPT_DIR, "data", "requests")
+_QUERY_SEQ = 0
 
 _INPUT_STATE = {
     "active": False,
@@ -753,236 +929,527 @@ _INPUT_STATE = {
     "last_blink": 0.0,
     "send_hover": False,
     "clear_hover": False,
+    "stop_hover": False,
+    "talk_hover": False,
     "bar_rect": None,       # (x, y, w, h)
     "send_rect": None,      # (x, y, w, h)
     "clear_rect": None,     # (x, y, w, h)
+    "stop_rect": None,      # (x, y, w, h)
+    "talk_rect": None,      # (x, y, w, h)
     "chat_history": [],     # list of (role, text, time)
-    "last_recorded_reply": ""
+    "last_recorded_reply": "",
+    "last_recorded_req_id": "",
 }
 
 
+def _atomic_write_json(path: str, payload: dict):
+    """Atomically write JSON via temp file + os.replace to prevent partial reads."""
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{path}.{os.getpid()}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f)
+        f.flush()
+    os.replace(tmp_path, path)
+
+
+def dispatch_hud_action(action_code: str):
+    """Publish a HUD action command (e.g. __ACTIVATE_VOICE__, __STOP__) to the unified pipeline."""
+    global _QUERY_SEQ
+    _QUERY_SEQ += 1
+    payload = {
+        "query_id": f"{int(time.time() * 1000)}_{os.getpid()}_{_QUERY_SEQ:06d}_{action_code}",
+        "text": action_code,
+        "input_method": "button",
+        "timestamp": time.time()
+    }
+    try:
+        _atomic_write_json(DATA_USER_QUERY, payload)
+    except Exception as e:
+        print("[Interface] Action dispatch error:", e)
+
+
 def submit_text_input(query_text: str):
-    """Publish a typed text command to data/user_query.json for the unified pipeline."""
+    """Atomically queue a typed text command in data/requests/ for reliable backend delivery."""
+    global _QUERY_SEQ
     q = query_text.strip()
     if not q:
         return
+    _QUERY_SEQ += 1
+    qid = f"{int(time.time() * 1000)}_{os.getpid()}_{_QUERY_SEQ:06d}"
     payload = {
-        "query_id": f"{time.time()}_{os.getpid()}",
+        "query_id": qid,
         "text": q,
         "input_method": "text",
         "timestamp": time.time()
     }
+    req_path = os.path.join(DATA_REQUESTS_DIR, f"{qid}.json")
     try:
-        os.makedirs(os.path.join(SCRIPT_DIR, "data"), exist_ok=True)
-        with open(DATA_USER_QUERY, "w", encoding="utf-8") as f:
-            json.dump(payload, f)
+        _atomic_write_json(req_path, payload)
+        _INPUT_STATE["chat_history"].append(("YOU", q, time.time()))
+        if len(_INPUT_STATE["chat_history"]) > 6:
+            _INPUT_STATE["chat_history"].pop(0)
+        _INPUT_STATE["text"] = ""
     except Exception as e:
         print("[Interface] Query dispatch error:", e)
+        _INPUT_STATE["chat_history"].append(("ERROR", f"Failed to send query: {e}", time.time()))
+        if len(_INPUT_STATE["chat_history"]) > 6:
+            _INPUT_STATE["chat_history"].pop(0)
 
-    _INPUT_STATE["chat_history"].append(("YOU", q, time.time()))
-    if len(_INPUT_STATE["chat_history"]) > 6:
-        _INPUT_STATE["chat_history"].pop(0)
-    _INPUT_STATE["text"] = ""
+
+def _wrap_text_lines(text: str, max_px: int, font, font_scale: float, thickness: int = 1) -> list:
+    """Wrap multi-line text into pixel-width-bounded lines for HUD rendering."""
+    wrapped = []
+    for para in str(text).splitlines() or [""]:
+        para = para.strip()
+        if not para:
+            continue
+        words = para.split(" ")
+        cur = ""
+        for w_tok in words:
+            cand = f"{cur} {w_tok}".strip() if cur else w_tok
+            tw, _ = cv2.getTextSize(cand, font, font_scale, thickness)[0]
+            if tw <= max_px or not cur:
+                cur = cand
+            else:
+                wrapped.append(cur)
+                cur = w_tok
+        if cur:
+            wrapped.append(cur)
+    return wrapped or [""]
 
 
 def draw_chat_history_overlay(img, W, H, K):
-    """Render floating holographic dialogue history above the input bar."""
+    """Render floating holographic dialogue history above the input bar with multi-line wrapping."""
     history = _INPUT_STATE["chat_history"]
     if not history:
         return
 
-    hist_w = int(min(W * 0.74, 880 * K))
+    hist_w = int(min(W * 0.78, 920 * K))
     x0 = (W - hist_w) // 2
-    bar_y = H - int(55 * K)
-    
-    # Calculate box height based on items
-    items_to_show = history[-3:]
-    box_h = len(items_to_show) * int(22 * K) + int(14 * K)
-    y0 = max(int(60 * K), bar_y - box_h - int(8 * K))
+    is_multi = "\n" in _INPUT_STATE["text"]
+    console_h = int(72 * K) if is_multi else int(54 * K)
+    bar_top = H - console_h - int(44 * K)
 
-    # Translucent glass backing
-    overlay = img.copy()
-    cv2.rectangle(overlay, (x0, y0), (x0 + hist_w, y0 + box_h), (10, 16, 28), -1)
-    cv2.rectangle(overlay, (x0, y0), (x0 + hist_w, y0 + box_h), col(C_MID, 0.45), 1)
-    cv2.addWeighted(overlay, 0.70, img, 0.30, 0, img)
+    fs = 0.44 * K
+    line_h = max(14, int(19 * K))
+    pad_x = int(12 * K)
+    max_lines_budget = max(4, min(16, (bar_top - int(80 * K)) // line_h))
 
-    # Render entries
-    curr_y = y0 + int(18 * K)
-    for role, text, _ in items_to_show:
-        role_col = C_BRIGHT if role == "YOU" else C_WHITE
+    # Build wrapped entries from most recent turns within vertical budget
+    rendered_entries = []
+    total_lines = 0
+    for role, text, _ in reversed(history[-4:]):
         prefix = f"[{role}]: "
-        fs = 0.46 * K
-        # Draw prefix
-        cv2.putText(img, prefix, (x0 + int(10 * K), curr_y),
-                    cv2.FONT_HERSHEY_SIMPLEX, fs, col(role_col, 0.95), 1, cv2.LINE_AA)
         pw, _ = cv2.getTextSize(prefix, cv2.FONT_HERSHEY_SIMPLEX, fs, 1)[0]
-        # Draw message content (truncated to fit box)
-        max_chars = int(hist_w / (8.5 * K))
-        disp_text = text if len(text) <= max_chars else text[:max_chars - 3] + "..."
-        text_col = col(C_TEXT if role == "YOU" else C_WHITE, 0.90)
-        cv2.putText(img, disp_text, (x0 + int(10 * K) + pw, curr_y),
-                    cv2.FONT_HERSHEY_SIMPLEX, fs, text_col, 1, cv2.LINE_AA)
-        curr_y += int(22 * K)
+        avail_px = max(120, hist_w - pad_x * 2 - pw)
+        lines = _wrap_text_lines(text, avail_px, cv2.FONT_HERSHEY_SIMPLEX, fs, 1)
+        remaining = max_lines_budget - total_lines
+        if remaining <= 0:
+            break
+        if len(lines) > remaining:
+            lines = lines[:remaining]
+            if len(lines[-1]) > 3:
+                lines[-1] = lines[-1][:-3] + "..."
+        rendered_entries.append((role, prefix, pw, lines))
+        total_lines += len(lines)
+    rendered_entries.reverse()
+    if not rendered_entries:
+        return
+
+    box_h = total_lines * line_h + int(14 * K)
+    y0 = max(int(60 * K), bar_top - box_h - int(10 * K))
+    r_hist = int(8 * K)
+    _INPUT_STATE["chat_rect"] = (x0, y0, hist_w, box_h)
+
+    # Translucent rounded glass backing
+    overlay = img.copy()
+    draw_rounded_rect(overlay, x0, y0, x0 + hist_w, y0 + box_h, (10, 15, 26), r_hist, -1)
+    cv2.addWeighted(overlay, 0.78, img, 0.22, 0, img)
+    draw_rounded_rect(img, x0, y0, x0 + hist_w, y0 + box_h, col(C_MID, 0.50), r_hist, 1)
+    cv2.line(img, (x0 + r_hist, y0 + 1), (x0 + hist_w - r_hist, y0 + 1), col(C_BRIGHT, 0.45), 1)
+
+    curr_y = y0 + int(17 * K)
+    for role, prefix, pw, lines in rendered_entries:
+        role_col = C_BRIGHT if role == "YOU" else ((70, 85, 255) if role == "ERROR" else C_WHITE)
+        base_text_col = col(C_TEXT if role == "YOU" else C_WHITE, 0.92)
+        for idx, line in enumerate(lines):
+            if idx == 0:
+                cv2.putText(img, prefix, (x0 + pad_x, curr_y),
+                            cv2.FONT_HERSHEY_SIMPLEX, fs, col(role_col, 0.95), 1, cv2.LINE_AA)
+            l_col = col(C_BRIGHT, 0.95) if (line.startswith("Sources:") or line.startswith("[1]") or line.startswith("[2]") or line.startswith("[3]")) else base_text_col
+            cv2.putText(img, line, (x0 + pad_x + pw, curr_y),
+                        cv2.FONT_HERSHEY_SIMPLEX, fs, l_col, 1, cv2.LINE_AA)
+            curr_y += line_h
+
+
+def draw_rounded_rect(img, x1, y1, x2, y2, color, radius=8, thickness=-1):
+    """Draws an anti-aliased smooth rounded rectangle (filled or outlined) on an OpenCV image."""
+    r = int(max(1, min(radius, (x2 - x1) // 2, (y2 - y1) // 2)))
+    if thickness == -1:
+        # Filled rounded rectangle
+        cv2.rectangle(img, (x1 + r, y1), (x2 - r, y2), color, -1)
+        cv2.rectangle(img, (x1, y1 + r), (x2, y2 - r), color, -1)
+        cv2.circle(img, (x1 + r, y1 + r), r, color, -1, cv2.LINE_AA)
+        cv2.circle(img, (x2 - r, y1 + r), r, color, -1, cv2.LINE_AA)
+        cv2.circle(img, (x1 + r, y2 - r), r, color, -1, cv2.LINE_AA)
+        cv2.circle(img, (x2 - r, y2 - r), r, color, -1, cv2.LINE_AA)
+    else:
+        # Outlined rounded rectangle
+        cv2.line(img, (x1 + r, y1), (x2 - r, y1), color, thickness, cv2.LINE_AA)
+        cv2.line(img, (x1 + r, y2), (x2 - r, y2), color, thickness, cv2.LINE_AA)
+        cv2.line(img, (x1, y1 + r), (x1, y2 - r), color, thickness, cv2.LINE_AA)
+        cv2.line(img, (x2, y1 + r), (x2, y2 - r), color, thickness, cv2.LINE_AA)
+        cv2.ellipse(img, (x1 + r, y1 + r), (r, r), 180, 0, 90, color, thickness, cv2.LINE_AA)
+        cv2.ellipse(img, (x2 - r, y1 + r), (r, r), 270, 0, 90, color, thickness, cv2.LINE_AA)
+        cv2.ellipse(img, (x2 - r, y2 - r), (r, r), 0, 0, 90, color, thickness, cv2.LINE_AA)
+        cv2.ellipse(img, (x1 + r, y2 - r), (r, r), 90, 0, 90, color, thickness, cv2.LINE_AA)
 
 
 def draw_holographic_input_bar(img, W, H, K, now):
-    """Render high-tech cyberpunk glowing holographic search/command bar with neon styling and HUD telemetry."""
-    bar_w = int(min(W * 0.76, 920 * K))
-    bar_h = int(42 * K)
+    """
+    Render premium, elevated cyberpunk AI command console.
+    Features frosted obsidian glass, rounded corners, inset slot, animated audio equalizer,
+    live mic status pills, multiline input, and tactile quick-action buttons ([TALK], [STOP], [CLR], [SEND]).
+    """
+    is_multiline = "\n" in _INPUT_STATE["text"]
+    bar_w = int(min(W * 0.90, 1080 * K))
+    bar_h = int(72 * K) if is_multiline else int(54 * K)
     x0 = (W - bar_w) // 2
-    y0 = H - int(56 * K)
+    y0 = H - bar_h - int(16 * K)
+    r_panel = int(10 * K)
 
     _INPUT_STATE["bar_rect"] = (x0, y0, bar_w, bar_h)
 
     # Action Button dimensions
-    btn_w = int(68 * K)
-    btn_h = bar_h - int(10 * K)
-    btn_y = y0 + int(5 * K)
-    send_x = x0 + bar_w - btn_w - int(8 * K)
-    clr_x = send_x - btn_w - int(8 * K)
+    btn_w = int(66 * K)
+    btn_h = int(34 * K)
+    btn_y = y0 + (bar_h - btn_h) // 2
+    btn_r = int(6 * K)
+
+    send_x = x0 + bar_w - btn_w - int(10 * K)
+    clr_x = send_x - int(58 * K) - int(6 * K)
+    stop_x = clr_x - btn_w - int(6 * K)
+    talk_x = stop_x - btn_w - int(6 * K)
+
     _INPUT_STATE["send_rect"] = (send_x, btn_y, btn_w, btn_h)
-    _INPUT_STATE["clear_rect"] = (clr_x, btn_y, btn_w, btn_h)
+    _INPUT_STATE["clear_rect"] = (clr_x, btn_y, int(58 * K), btn_h)
+    _INPUT_STATE["stop_rect"] = (stop_x, btn_y, btn_w, btn_h)
+    _INPUT_STATE["talk_rect"] = (talk_x, btn_y, btn_w, btn_h)
 
     # 1. Subtle Outer Glow Halo (breathing neon bloom)
-    pulse = 0.55 + 0.45 * math.sin(now * 3.2)
-    glow_expand = int(4 * K)
-    glow_col = col(C_BRIGHT, 0.22 * pulse) if _INPUT_STATE["active"] else col(C_MID, 0.12 * pulse)
+    pulse = 0.55 + 0.45 * math.sin(now * 3.4)
+    glow_expand = int(5 * K)
+    glow_col = col(C_BRIGHT, 0.20 * pulse) if _INPUT_STATE["active"] else col(C_MID, 0.09 * pulse)
     overlay = img.copy()
-    cv2.rectangle(overlay, (x0 - glow_expand, y0 - glow_expand),
-                  (x0 + bar_w + glow_expand, y0 + bar_h + glow_expand), glow_col, -1)
+    draw_rounded_rect(overlay, x0 - glow_expand, y0 - glow_expand,
+                      x0 + bar_w + glow_expand, y0 + bar_h + glow_expand, glow_col, r_panel + glow_expand, -1)
 
-    # 2. Glassmorphic Translucent Dark Navy Body
-    body_col = (14, 20, 32) if _INPUT_STATE["active"] else (8, 12, 22)
-    cv2.rectangle(overlay, (x0, y0), (x0 + bar_w, y0 + bar_h), body_col, -1)
+    # 2. Elevated Glassmorphic Deep Obsidian Console Body
+    body_col = (18, 24, 38) if _INPUT_STATE["active"] else (12, 16, 26)
+    draw_rounded_rect(overlay, x0, y0, x0 + bar_w, y0 + bar_h, body_col, r_panel, -1)
 
-    # 3. Top Cyber Bevel Highlight (horizontal light rail)
-    top_rail_col = col(C_BRIGHT, 0.45 if _INPUT_STATE["active"] else 0.25)
-    cv2.line(overlay, (x0 + int(12 * K), y0 + 1), (x0 + bar_w - int(12 * K), y0 + 1), top_rail_col, 1)
+    # 3. Top Cyber Light Rail
+    top_rail_col = col(C_BRIGHT, 0.65 if _INPUT_STATE["active"] else 0.35)
+    cv2.line(overlay, (x0 + r_panel + int(6 * K), y0 + 1), (x0 + bar_w - r_panel - int(6 * K), y0 + 1), top_rail_col, 1)
 
-    cv2.addWeighted(overlay, 0.78, img, 0.22, 0, img)
+    cv2.addWeighted(overlay, 0.82, img, 0.18, 0, img)
 
-    # 4. Precision Tech Borders (Dual-rail cyberpunk border)
-    border_main = col(C_BRIGHT, 0.95 if _INPUT_STATE["active"] else 0.65)
-    border_inner = col(C_MID, 0.40 if _INPUT_STATE["active"] else 0.25)
-    cv2.rectangle(img, (x0, y0), (x0 + bar_w, y0 + bar_h), border_main, 1, cv2.LINE_AA)
-    cv2.rectangle(img, (x0 + 2, y0 + 2), (x0 + bar_w - 2, y0 + bar_h - 2), border_inner, 1, cv2.LINE_AA)
+    # 4. Precision Rounded Tech Borders
+    border_main = col(C_BRIGHT, 0.95 if _INPUT_STATE["active"] else 0.70)
+    border_inner = col(C_MID, 0.45 if _INPUT_STATE["active"] else 0.25)
+    draw_rounded_rect(img, x0, y0, x0 + bar_w, y0 + bar_h, border_main, r_panel, 1)
+    draw_rounded_rect(img, x0 + 2, y0 + 2, x0 + bar_w - 2, y0 + bar_h - 2, border_inner, r_panel - 2, 1)
 
-    # 5. Sci-Fi Chamfer Corner Targeting Reticles
-    c_len = int(12 * K)
-    reticle_col = col(C_BRIGHT, 1.0)
-    # Top-Left Reticle
-    cv2.line(img, (x0 - 2, y0), (x0 + c_len, y0), reticle_col, 2)
-    cv2.line(img, (x0, y0 - 2), (x0, y0 + c_len), reticle_col, 2)
-    # Top-Right Reticle
-    cv2.line(img, (x0 + bar_w - c_len, y0), (x0 + bar_w + 2, y0), reticle_col, 2)
-    cv2.line(img, (x0 + bar_w, y0 - 2), (x0 + bar_w, y0 + c_len), reticle_col, 2)
-    # Bottom-Left Reticle
-    cv2.line(img, (x0 - 2, y0 + bar_h), (x0 + c_len, y0 + bar_h), reticle_col, 2)
-    cv2.line(img, (x0, y0 + bar_h - c_len), (x0, y0 + bar_h + 2), reticle_col, 2)
-    # Bottom-Right Reticle
-    cv2.line(img, (x0 + bar_w - c_len, y0 + bar_h), (x0 + bar_w + 2, y0 + bar_h), reticle_col, 2)
-    cv2.line(img, (x0 + bar_w, y0 + bar_h - c_len), (x0 + bar_w, y0 + bar_h + 2), reticle_col, 2)
+    # 5. Upper Status Header & Animated Telemetry Rail
+    st_info = get_vision_state_info()
+    mic_raw = str(st_info.get("mic_state", "")).upper()
+    state_raw = str(st_info.get("state", "")).lower()
+    hud_raw = str(st_info.get("hud_status", "")).upper()
+    tts_raw = str(st_info.get("tts_state", "")).upper()
+    tts_err = str(st_info.get("tts_error", "")).strip()
 
-    # 6. Upper Telemetry Header Badge
-    badge_fs = 0.34 * K
-    status_tag = "SYS // INPUT_CHANNEL: ACTIVE" if _INPUT_STATE["active"] else "SYS // INPUT_CHANNEL: READY"
-    dot_col = col(C_BRIGHT, 1.0) if _INPUT_STATE["active"] else col(C_MID, 0.75)
-    cv2.circle(img, (x0 + int(8 * K), y0 - int(6 * K)), int(3 * K), dot_col, -1, cv2.LINE_AA)
-    cv2.putText(img, status_tag, (x0 + int(16 * K), y0 - int(4 * K)),
-                cv2.FONT_HERSHEY_SIMPLEX, badge_fs, col(C_TEXT, 0.85), 1, cv2.LINE_AA)
+    # Determine Live State Pill & Colors
+    if state_raw == "mic_error" or "MIC ERROR" in mic_raw:
+        pill_dot = (40, 40, 245)
+        pill_text = "● MIC ERROR"
+        pill_border = (60, 60, 255)
+        eq_active = False
+    elif state_raw == "error" or hud_raw in ("ERROR", "SEARCH ERROR"):
+        pill_dot = (40, 40, 245)
+        pill_text = f"● {hud_raw or 'ERROR'}"
+        pill_border = (60, 60, 255)
+        eq_active = False
+    elif state_raw == "searching" or hud_raw in ("SEARCHING", "RETRIEVING RESULTS", "READING SOURCES", "ANALYZING INFORMATION"):
+        pill_dot = (0, 215, 255)
+        pill_text = f"✦ {hud_raw or 'SEARCHING'}..."
+        pill_border = (0, 190, 230)
+        eq_active = False
+    elif "TTS INITIALIZING" in tts_raw:
+        pill_dot = (0, 215, 255)
+        pill_text = "✦ TTS INITIALIZING..."
+        pill_border = (0, 190, 230)
+        eq_active = False
+    elif "GENERATING SPEECH" in tts_raw:
+        pill_dot = (0, 215, 255)
+        pill_text = "✦ GENERATING SPEECH..."
+        pill_border = (0, 190, 230)
+        eq_active = False
+    elif "MIC INITIALIZING" in mic_raw:
+        pill_dot = (0, 215, 255)
+        pill_text = "✦ MIC INITIALIZING..."
+        pill_border = (0, 190, 230)
+        eq_active = False
+    elif state_raw == "generating" or hud_raw == "GENERATING RESPONSE":
+        pill_dot = (0, 215, 255)
+        pill_text = "✦ GENERATING RESPONSE..."
+        pill_border = (0, 190, 230)
+        eq_active = False
+    elif state_raw == "speaking" or "SPEAK" in mic_raw or tts_raw == "SPEAKING":
+        pill_dot = (40, 40, 245)
+        pill_text = "● VISION SPEAKING"
+        pill_border = (60, 60, 255)
+        eq_active = False
+    elif "SPEECH DETECTED" in mic_raw or state_raw == "speech_detected":
+        pill_dot = (0, 255, 200)
+        pill_text = "● SPEECH DETECTED"
+        pill_border = (0, 220, 180)
+        eq_active = True
+    elif "TRANSCRIB" in mic_raw or state_raw == "transcribing":
+        pill_dot = (255, 180, 50)
+        pill_text = "● TRANSCRIBING AUDIO"
+        pill_border = (240, 160, 40)
+        eq_active = True
+    elif "TRANSCRIPTION COMPLETE" in mic_raw or state_raw == "transcription_complete":
+        pill_dot = (0, 230, 140)
+        pill_text = "● TRANSCRIPTION COMPLETE"
+        pill_border = (0, 200, 120)
+        eq_active = False
+    elif "PAUSE" in mic_raw or state_raw in ("processing", "thinking") or hud_raw == "PROCESSING":
+        pill_dot = (0, 215, 255)
+        pill_text = "✦ PROCESSING..."
+        pill_border = (0, 190, 230)
+        eq_active = False
+    elif state_raw in ("response_ready", "executing") or hud_raw == "RESPONSE READY":
+        pill_dot = (0, 230, 140)
+        pill_text = "● RESPONSE READY" + (" (TTS WARN)" if tts_err else "")
+        pill_border = (0, 200, 120)
+        eq_active = False
+    elif "LISTEN" in mic_raw or "MIC ACTIVE" in mic_raw or state_raw == "listening":
+        pill_dot = col(C_BRIGHT, 0.70 + 0.30 * pulse)
+        pill_text = "● MIC ACTIVE"
+        pill_border = col(C_BRIGHT, 0.85)
+        eq_active = True
+    elif "CLAP" in mic_raw or state_raw == "monitoring":
+        pill_dot = col(C_MID, 0.85)
+        pill_text = "○ CLAP & WAKE-WORD ACTIVE"
+        pill_border = col(C_MID, 0.65)
+        eq_active = False
+    elif "INTERRUPT" in mic_raw or state_raw == "interrupted":
+        pill_dot = (0, 140, 255)
+        pill_text = "■ STOPPED"
+        pill_border = (0, 120, 220)
+        eq_active = False
+    else:
+        pill_dot = col(C_MID, 0.65)
+        pill_text = "○ MIC STANDBY"
+        pill_border = col(C_MID, 0.45)
+        eq_active = False
 
-    link_tag = "[ PROTOCOL // DIRECT_LINK ]"
-    lt_w, _ = cv2.getTextSize(link_tag, cv2.FONT_HERSHEY_SIMPLEX, badge_fs, 1)[0]
-    cv2.putText(img, link_tag, (x0 + bar_w - lt_w - int(4 * K), y0 - int(4 * K)),
-                cv2.FONT_HERSHEY_SIMPLEX, badge_fs, col(C_MID, 0.60), 1, cv2.LINE_AA)
+    pill_fs = 0.32 * K
+    pill_tw, _ = cv2.getTextSize(pill_text, cv2.FONT_HERSHEY_SIMPLEX, pill_fs, 1)[0]
+    pill_w = pill_tw + int(24 * K)
+    pill_h = int(16 * K)
+    pill_x = x0 + int(8 * K)
+    pill_y = y0 - pill_h - int(5 * K)
+
+    # Draw Status Pill with rounded corners
+    draw_rounded_rect(img, pill_x, pill_y, pill_x + pill_w, pill_y + pill_h, pill_border, int(4 * K), 1)
+    cv2.putText(img, pill_text, (pill_x + int(8 * K), pill_y + int(12 * K)),
+                cv2.FONT_HERSHEY_SIMPLEX, pill_fs, pill_dot, 1, cv2.LINE_AA)
+
+    # Animated Mini Equalizer Bars (||||) when listening or transcribing
+    if eq_active:
+        eq_x = pill_x + pill_w + int(8 * K)
+        eq_y_mid = pill_y + pill_h // 2
+        for bar_idx in range(4):
+            bar_amp = int((4 + 3 * math.sin(now * 8.0 + bar_idx * 1.5)) * K)
+            bx = eq_x + int(bar_idx * 5 * K)
+            cv2.line(img, (bx, eq_y_mid - bar_amp), (bx, eq_y_mid + bar_amp), col(C_BRIGHT, 0.9), 1, cv2.LINE_AA)
+
+    # Right side of status rail: Protocol / Shortcuts
+    hints = "SHIFT+ENTER: NEWLINE  |  ENTER: SEND  |  ESC: BLUR"
+    hint_fs = 0.30 * K
+    ht_w, _ = cv2.getTextSize(hints, cv2.FONT_HERSHEY_SIMPLEX, hint_fs, 1)[0]
+    cv2.putText(img, hints, (x0 + bar_w - ht_w - int(6 * K), y0 - int(5 * K)),
+                cv2.FONT_HERSHEY_SIMPLEX, hint_fs, col(C_MID, 0.65), 1, cv2.LINE_AA)
+
+    # 6. Recessed Dark Input Slot (Distinct Inset Field)
+    slot_x1 = x0 + int(10 * K)
+    slot_y1 = y0 + int(7 * K)
+    slot_x2 = talk_x - int(10 * K)
+    slot_y2 = y0 + bar_h - int(7 * K)
+    slot_r = int(6 * K)
+
+    slot_overlay = img.copy()
+    slot_bg = (10, 14, 22) if not _INPUT_STATE["active"] else (14, 18, 30)
+    draw_rounded_rect(slot_overlay, slot_x1, slot_y1, slot_x2, slot_y2, slot_bg, slot_r, -1)
+    cv2.addWeighted(slot_overlay, 0.85, img, 0.15, 0, img)
+
+    slot_border = col(C_BRIGHT, 0.80) if _INPUT_STATE["active"] else col(C_MID, 0.40)
+    draw_rounded_rect(img, slot_x1, slot_y1, slot_x2, slot_y2, slot_border, slot_r, 1)
 
     # 7. Holographic Prompt Terminal Glyph
-    prefix = "⚡ > "
-    fs = 0.50 * K
-    cv2.putText(img, prefix, (x0 + int(14 * K), y0 + int(27 * K)),
+    prefix = ">> "
+    fs = 0.46 * K
+    line_h = int(22 * K)
+    first_line_y = slot_y1 + int(24 * K) if not is_multiline else slot_y1 + int(20 * K)
+    cv2.putText(img, prefix, (slot_x1 + int(10 * K), first_line_y),
                 cv2.FONT_HERSHEY_SIMPLEX, fs, col(C_BRIGHT, 1.0), 1, cv2.LINE_AA)
     pw, _ = cv2.getTextSize(prefix, cv2.FONT_HERSHEY_SIMPLEX, fs, 1)[0]
-    text_x = x0 + int(14 * K) + pw
+    text_x = slot_x1 + int(10 * K) + pw
+    max_text_w = slot_x2 - text_x - int(10 * K)
 
-    # 8. User Input String or Responsive Placeholder
-    if _INPUT_STATE["text"]:
-        disp = _INPUT_STATE["text"]
-        max_px = clr_x - text_x - int(12 * K)
-        tw, _ = cv2.getTextSize(disp, cv2.FONT_HERSHEY_SIMPLEX, fs, 1)[0]
-        while tw > max_px and len(disp) > 1:
-            disp = disp[1:]
-            tw, _ = cv2.getTextSize(disp, cv2.FONT_HERSHEY_SIMPLEX, fs, 1)[0]
+    # 8. User Input String (with Multiline & wrapping support)
+    raw_text = _INPUT_STATE["text"]
+    if raw_text:
+        lines = raw_text.split("\n")
+        display_lines = lines[-2:] if is_multiline else lines[-1:]
 
-        cv2.putText(img, disp, (text_x, y0 + int(27 * K)),
-                    cv2.FONT_HERSHEY_SIMPLEX, fs, col(C_WHITE, 1.0), 1, cv2.LINE_AA)
+        for idx, line_str in enumerate(display_lines):
+            curr_y = first_line_y + idx * line_h
+            disp = line_str
+            lw, _ = cv2.getTextSize(disp, cv2.FONT_HERSHEY_SIMPLEX, fs, 1)[0]
+            while lw > max_text_w and len(disp) > 1:
+                disp = disp[1:]
+                lw, _ = cv2.getTextSize(disp, cv2.FONT_HERSHEY_SIMPLEX, fs, 1)[0]
 
-        # High-tech Blinking Neon Cursor
-        if _INPUT_STATE["active"]:
-            if now - _INPUT_STATE["last_blink"] > 0.42:
-                _INPUT_STATE["cursor_visible"] = not _INPUT_STATE["cursor_visible"]
-                _INPUT_STATE["last_blink"] = now
-            if _INPUT_STATE["cursor_visible"]:
-                cur_x = text_x + tw + 3
-                cv2.line(img, (cur_x, y0 + int(9 * K)), (cur_x, y0 + bar_h - int(9 * K)),
-                         col(C_BRIGHT, 1.0), 2, cv2.LINE_AA)
-                cv2.circle(img, (cur_x, y0 + int(8 * K)), 1, col(C_WHITE, 1.0), -1)
+            cv2.putText(img, disp, (text_x, curr_y),
+                        cv2.FONT_HERSHEY_SIMPLEX, fs, col(C_WHITE, 1.0), 1, cv2.LINE_AA)
+
+            # High-tech Blinking Neon Cursor on active line
+            if _INPUT_STATE["active"] and idx == len(display_lines) - 1:
+                if now - _INPUT_STATE["last_blink"] > 0.42:
+                    _INPUT_STATE["cursor_visible"] = not _INPUT_STATE["cursor_visible"]
+                    _INPUT_STATE["last_blink"] = now
+                if _INPUT_STATE["cursor_visible"]:
+                    cur_x = text_x + lw + 3
+                    cv2.line(img, (cur_x, curr_y - int(14 * K)), (cur_x, curr_y + int(4 * K)),
+                             col(C_BRIGHT, 1.0), 2, cv2.LINE_AA)
+                    cv2.circle(img, (cur_x, curr_y - int(14 * K)), 1, col(C_WHITE, 1.0), -1)
     else:
-        placeholder = "Type message or command... (Click or press '/' to type, Enter to execute)"
+        placeholder = "Ask VISION anything or type a command..."
         if _INPUT_STATE["active"]:
-            placeholder = "Enter instruction... (Press Enter to execute, Esc to blur)"
-        cv2.putText(img, placeholder, (text_x, y0 + int(27 * K)),
+            placeholder = "Type message or command... (Enter to send, Shift+Enter for new line)"
+        cv2.putText(img, placeholder, (text_x, first_line_y),
                     cv2.FONT_HERSHEY_SIMPLEX, fs * 0.88, col(C_MID, 0.70), 1, cv2.LINE_AA)
         if _INPUT_STATE["active"]:
-            cv2.line(img, (text_x, y0 + int(9 * K)), (text_x, y0 + bar_h - int(9 * K)),
+            cv2.line(img, (text_x, first_line_y - int(14 * K)), (text_x, first_line_y + int(4 * K)),
                      col(C_BRIGHT, 1.0), 2, cv2.LINE_AA)
 
-    # 9. Polished [CLR] Button
-    btn_fs = 0.40 * K
-    clr_hover = _INPUT_STATE.get("clear_hover", False)
-    if clr_hover:
-        clr_fill = img.copy()
-        cv2.rectangle(clr_fill, (clr_x, btn_y), (clr_x + btn_w, btn_y + btn_h), (35, 45, 95), -1)
-        cv2.addWeighted(clr_fill, 0.7, img, 0.3, 0, img)
-        clr_border = col((100, 140, 255), 1.0)
-        clr_text_col = col(C_WHITE, 1.0)
-    else:
-        clr_border = col(C_MID, 0.55)
-        clr_text_col = col(C_TEXT, 0.75)
-    cv2.rectangle(img, (clr_x, btn_y), (clr_x + btn_w, btn_y + btn_h), clr_border, 1, cv2.LINE_AA)
-    clr_label = "✕ CLR"
-    cl_w, _ = cv2.getTextSize(clr_label, cv2.FONT_HERSHEY_SIMPLEX, btn_fs, 1)[0]
-    cv2.putText(img, clr_label, (clr_x + (btn_w - cl_w) // 2, btn_y + int(21 * K)),
-                cv2.FONT_HERSHEY_SIMPLEX, btn_fs, clr_text_col, 1, cv2.LINE_AA)
+    # 9. Tactile Action Buttons with Rounded Corners & Glow
+    btn_fs = 0.38 * K
+    text_y_offset = int(22 * K)
 
-    # 10. Polished [SEND] Button
-    send_hover = _INPUT_STATE.get("send_hover", False)
-    if send_hover:
-        send_fill = img.copy()
-        cv2.rectangle(send_fill, (send_x, btn_y), (send_x + btn_w, btn_y + btn_h), (95, 75, 20), -1)
-        cv2.addWeighted(send_fill, 0.75, img, 0.25, 0, img)
-        send_border = col(C_BRIGHT, 1.0)
-        send_text_col = col(C_WHITE, 1.0)
+    # Button 1: [🎙 TALK] (Push to Talk / Activate Voice)
+    talk_hover = _INPUT_STATE.get("talk_hover", False)
+    is_listening = "LISTEN" in mic_raw or state_raw == "listening"
+    talk_bg = img.copy()
+    if is_listening:
+        draw_rounded_rect(talk_bg, talk_x, btn_y, talk_x + btn_w, btn_y + btn_h, (35, 80, 50), btn_r, -1)
+        cv2.addWeighted(talk_bg, 0.80, img, 0.20, 0, img)
+        draw_rounded_rect(img, talk_x, btn_y, talk_x + btn_w, btn_y + btn_h, col(C_BRIGHT, 1.0), btn_r, 2)
+        talk_tcol = col(C_WHITE, 1.0)
+    elif talk_hover:
+        draw_rounded_rect(talk_bg, talk_x, btn_y, talk_x + btn_w, btn_y + btn_h, (40, 70, 80), btn_r, -1)
+        cv2.addWeighted(talk_bg, 0.80, img, 0.20, 0, img)
+        draw_rounded_rect(img, talk_x, btn_y, talk_x + btn_w, btn_y + btn_h, col(C_BRIGHT, 1.0), btn_r, 1)
+        talk_tcol = col(C_WHITE, 1.0)
     else:
-        send_border = col(C_BRIGHT, 0.75) if _INPUT_STATE["active"] else col(C_MID, 0.65)
-        send_text_col = col(C_BRIGHT, 0.95)
-    cv2.rectangle(img, (send_x, btn_y), (send_x + btn_w, btn_y + btn_h), send_border, 1, cv2.LINE_AA)
+        draw_rounded_rect(talk_bg, talk_x, btn_y, talk_x + btn_w, btn_y + btn_h, (20, 28, 38), btn_r, -1)
+        cv2.addWeighted(talk_bg, 0.70, img, 0.30, 0, img)
+        draw_rounded_rect(img, talk_x, btn_y, talk_x + btn_w, btn_y + btn_h, col(C_MID, 0.60), btn_r, 1)
+        talk_tcol = col(C_TEXT, 0.85)
+
+    talk_lbl = "TALK"
+    tl_w, _ = cv2.getTextSize(talk_lbl, cv2.FONT_HERSHEY_SIMPLEX, btn_fs, 1)[0]
+    cv2.putText(img, talk_lbl, (talk_x + (btn_w - tl_w) // 2, btn_y + text_y_offset),
+                cv2.FONT_HERSHEY_SIMPLEX, btn_fs, talk_tcol, 1, cv2.LINE_AA)
+
+    # Button 2: [■ STOP] (Instant Barge-In / Interrupt)
+    stop_hover = _INPUT_STATE.get("stop_hover", False)
+    is_active_speaking = state_raw == "speaking" or "SPEAK" in mic_raw
+    stop_bg = img.copy()
+    if is_active_speaking or stop_hover:
+        draw_rounded_rect(stop_bg, stop_x, btn_y, stop_x + btn_w, btn_y + btn_h, (25, 25, 105), btn_r, -1)
+        cv2.addWeighted(stop_bg, 0.85, img, 0.15, 0, img)
+        draw_rounded_rect(img, stop_x, btn_y, stop_x + btn_w, btn_y + btn_h, (50, 50, 255), btn_r, 2 if is_active_speaking else 1)
+        stop_tcol = col(C_WHITE, 1.0)
+    else:
+        draw_rounded_rect(stop_bg, stop_x, btn_y, stop_x + btn_w, btn_y + btn_h, (25, 20, 30), btn_r, -1)
+        cv2.addWeighted(stop_bg, 0.70, img, 0.30, 0, img)
+        draw_rounded_rect(img, stop_x, btn_y, stop_x + btn_w, btn_y + btn_h, (50, 40, 90), btn_r, 1)
+        stop_tcol = (90, 80, 160)
+
+    stop_lbl = "STOP"
+    stl_w, _ = cv2.getTextSize(stop_lbl, cv2.FONT_HERSHEY_SIMPLEX, btn_fs, 1)[0]
+    cv2.putText(img, stop_lbl, (stop_x + (btn_w - stl_w) // 2, btn_y + text_y_offset),
+                cv2.FONT_HERSHEY_SIMPLEX, btn_fs, stop_tcol, 1, cv2.LINE_AA)
+
+    # Button 3: [✕ CLR] (Clear Input Text)
+    clr_hover = _INPUT_STATE.get("clear_hover", False)
+    clr_w = int(58 * K)
+    clr_bg = img.copy()
+    if clr_hover:
+        draw_rounded_rect(clr_bg, clr_x, btn_y, clr_x + clr_w, btn_y + btn_h, (45, 45, 85), btn_r, -1)
+        cv2.addWeighted(clr_bg, 0.75, img, 0.25, 0, img)
+        draw_rounded_rect(img, clr_x, btn_y, clr_x + clr_w, btn_y + btn_h, col((120, 150, 255), 1.0), btn_r, 1)
+        clr_tcol = col(C_WHITE, 1.0)
+    else:
+        draw_rounded_rect(clr_bg, clr_x, btn_y, clr_x + clr_w, btn_y + btn_h, (20, 24, 34), btn_r, -1)
+        cv2.addWeighted(clr_bg, 0.70, img, 0.30, 0, img)
+        draw_rounded_rect(img, clr_x, btn_y, clr_x + clr_w, btn_y + btn_h, col(C_MID, 0.50), btn_r, 1)
+        clr_tcol = col(C_TEXT, 0.75)
+
+    clr_lbl = "CLR"
+    cl_w, _ = cv2.getTextSize(clr_lbl, cv2.FONT_HERSHEY_SIMPLEX, btn_fs, 1)[0]
+    cv2.putText(img, clr_lbl, (clr_x + (clr_w - cl_w) // 2, btn_y + text_y_offset),
+                cv2.FONT_HERSHEY_SIMPLEX, btn_fs, clr_tcol, 1, cv2.LINE_AA)
+
+    # Button 4: [► SEND] (Execute Command)
+    send_hover = _INPUT_STATE.get("send_hover", False)
+    send_bg = img.copy()
     if send_hover:
-        cv2.rectangle(img, (send_x + 2, btn_y + 2), (send_x + btn_w - 2, btn_y + btn_h - 2), col(C_WHITE, 0.6), 1, cv2.LINE_AA)
-    send_label = "► SEND"
-    sl_w, _ = cv2.getTextSize(send_label, cv2.FONT_HERSHEY_SIMPLEX, btn_fs, 1)[0]
-    cv2.putText(img, send_label, (send_x + (btn_w - sl_w) // 2, btn_y + int(21 * K)),
-                cv2.FONT_HERSHEY_SIMPLEX, btn_fs, send_text_col, 1, cv2.LINE_AA)
+        draw_rounded_rect(send_bg, send_x, btn_y, send_x + btn_w, btn_y + btn_h, (110, 85, 25), btn_r, -1)
+        cv2.addWeighted(send_bg, 0.85, img, 0.15, 0, img)
+        draw_rounded_rect(img, send_x, btn_y, send_x + btn_w, btn_y + btn_h, col(C_BRIGHT, 1.0), btn_r, 2)
+        send_tcol = col(C_WHITE, 1.0)
+    else:
+        draw_rounded_rect(send_bg, send_x, btn_y, send_x + btn_w, btn_y + btn_h, (65, 50, 18) if _INPUT_STATE["active"] else (22, 28, 38), btn_r, -1)
+        cv2.addWeighted(send_bg, 0.75, img, 0.25, 0, img)
+        draw_rounded_rect(img, send_x, btn_y, send_x + btn_w, btn_y + btn_h, col(C_BRIGHT, 0.85 if _INPUT_STATE["active"] else 0.60), btn_r, 1)
+        send_tcol = col(C_BRIGHT, 1.0 if _INPUT_STATE["active"] else 0.85)
+
+    send_lbl = "SEND"
+    sl_w, _ = cv2.getTextSize(send_lbl, cv2.FONT_HERSHEY_SIMPLEX, btn_fs, 1)[0]
+    cv2.putText(img, send_lbl, (send_x + (btn_w - sl_w) // 2, btn_y + text_y_offset),
+                cv2.FONT_HERSHEY_SIMPLEX, btn_fs, send_tcol, 1, cv2.LINE_AA)
 
 
 def on_mouse(ev, x, y, flags, _):
     # Check input bar and button interactions
-    if _INPUT_STATE["send_rect"] and _INPUT_STATE["clear_rect"] and _INPUT_STATE["bar_rect"]:
+    if _INPUT_STATE.get("bar_rect") and _INPUT_STATE.get("send_rect") and _INPUT_STATE.get("clear_rect"):
         sx, sy, sw, sh = _INPUT_STATE["send_rect"]
         cx, cy, cw, ch = _INPUT_STATE["clear_rect"]
+        stx, sty, stw, sth = _INPUT_STATE["stop_rect"]
+        tkx, tky, tkw, tkh = _INPUT_STATE["talk_rect"]
         bx, by, bw, bh = _INPUT_STATE["bar_rect"]
 
         _INPUT_STATE["send_hover"] = (sx <= x <= sx + sw and sy <= y <= sy + sh)
         _INPUT_STATE["clear_hover"] = (cx <= x <= cx + cw and cy <= y <= cy + ch)
+        _INPUT_STATE["stop_hover"] = (stx <= x <= stx + stw and sty <= y <= sty + sth)
+        _INPUT_STATE["talk_hover"] = (tkx <= x <= tkx + tkw and tky <= y <= tky + tkh)
 
         if ev == cv2.EVENT_LBUTTONDOWN:
             if _INPUT_STATE["send_hover"]:
@@ -990,6 +1457,18 @@ def on_mouse(ev, x, y, flags, _):
                 return
             elif _INPUT_STATE["clear_hover"]:
                 _INPUT_STATE["text"] = ""
+                return
+            elif _INPUT_STATE["stop_hover"]:
+                try:
+                    flag_p = os.path.join(tempfile.gettempdir(), "vision_interrupt.flag")
+                    with open(flag_p, "w", encoding="utf-8") as ff:
+                        ff.write("1")
+                except Exception:
+                    pass
+                dispatch_hud_action("__STOP__")
+                return
+            elif _INPUT_STATE["talk_hover"]:
+                dispatch_hud_action("__ACTIVATE_VOICE__")
                 return
             elif bx <= x <= bx + bw and by <= y <= by + bh:
                 _INPUT_STATE["active"] = True
@@ -1112,46 +1591,10 @@ def main():
 
         telemetry = tracker.poll()
 
-        # Update gesture status & dynamics from telemetry
-        if telemetry.hands_count > 0:
-            S["gesture_label"] = telemetry.active_gesture if telemetry.active_gesture != "NONE" else f"{telemetry.hands_count} HAND(S)"
-
-            # Smooth palm roll/tilt
-            target_roll = -telemetry.hand_roll * 0.8
-            S["roll"] += (target_roll - S["roll"]) * min(1.0, dt * 5.0)
-
-            # Hologram translation tracking primary palm position
-            if telemetry.palm_points:
-                px, py, _ = telemetry.palm_points[0]
-                S["target_offset_x"] = (px - 0.5) * W * 0.45
-                S["target_offset_y"] = (py - 0.5) * H * 0.45
-
-            # Zoom factor from two-hand pinch / depth
-            if abs(telemetry.zoom_factor - 1.0) > 1e-4:
-                S["zoom_t"] = clampz(S["zoom_t"] * telemetry.zoom_factor)
-
-            # Open palm burst
-            if telemetry.active_gesture in ("OPEN_PALM", "DUAL_OPEN_PALMS"):
-                if now - last_burst_time > 0.4:
-                    particle_system.trigger_burst(0.85)
-                    last_burst_time = now
-
-            # Gesture events (e.g. Swipes)
-            if telemetry.gesture_event == "SWIPE_RIGHT":
-                S["vyaw"] += 3.5
-                cx = W / 2 + S["offset_x"]
-                cy = H / 2 + S["offset_y"]
-                particle_system.trigger_ripple(cx, cy, max_radius=320.0, color=(255, 235, 140))
-            elif telemetry.gesture_event == "SWIPE_LEFT":
-                S["vyaw"] -= 3.5
-                cx = W / 2 + S["offset_x"]
-                cy = H / 2 + S["offset_y"]
-                particle_system.trigger_ripple(cx, cy, max_radius=320.0, color=(140, 235, 255))
-        else:
-            S["gesture_label"] = ""
-            S["target_offset_x"] = 0.0
-            S["target_offset_y"] = 0.0
-            S["roll"] += (0.0 - S["roll"]) * min(1.0, dt * 4.0)
+        # Update gesture status & holographic dynamics from telemetry
+        last_burst_time = apply_hand_telemetry_to_hud(
+            telemetry, S, W, H, dt, now, particle_system=particle_system, last_burst_time=last_burst_time
+        )
 
         # Smooth screen translation
         S["offset_x"] += (S["target_offset_x"] - S["offset_x"]) * min(1.0, dt * 6.5)
@@ -1200,16 +1643,28 @@ def main():
                      particle_system=particle_system, telemetry=telemetry)
         draw_scanline(img, now - t0)
 
-        # Camera picture-in-picture tracking HUD
-        if S.get("show_camera", True) and telemetry.preview_frame is not None:
-            draw_camera_pip(img, telemetry.preview_frame, K)
+        # Camera picture-in-picture tracking HUD (live frame or truthful unavailable/disconnected badge)
+        if S.get("show_camera", True):
+            draw_camera_pip(img, telemetry.preview_frame, K, telemetry=telemetry)
+        draw_system_telemetry_panel(img, K, telemetry=telemetry)
 
         # Synchronize conversation dialogue into chat history overlay
         st_info = get_vision_state_info()
         cur_reply = st_info.get("result", "").strip()
-        if cur_reply and cur_reply != _INPUT_STATE["last_recorded_reply"]:
+        cur_req_id = str(st_info.get("request_id", "") or "")
+        cur_state = str(st_info.get("state", "")).lower()
+        is_new_reply = bool(
+            cur_reply and (
+                (cur_req_id and cur_req_id != _INPUT_STATE["last_recorded_req_id"])
+                or (not cur_req_id and cur_reply != _INPUT_STATE["last_recorded_reply"])
+            )
+        )
+        if is_new_reply:
             _INPUT_STATE["last_recorded_reply"] = cur_reply
-            _INPUT_STATE["chat_history"].append(("VISION", cur_reply, now))
+            if cur_req_id:
+                _INPUT_STATE["last_recorded_req_id"] = cur_req_id
+            role_label = "ERROR" if cur_state == "error" else "VISION"
+            _INPUT_STATE["chat_history"].append((role_label, cur_reply, now))
             if len(_INPUT_STATE["chat_history"]) > 6:
                 _INPUT_STATE["chat_history"].pop(0)
 
@@ -1223,8 +1678,18 @@ def main():
         sync_render_size()
 
         if _INPUT_STATE["active"]:
-            if k == 13:  # Enter -> Submit text query
-                submit_text_input(_INPUT_STATE["text"])
+            if k == 13:  # Enter
+                is_shift = False
+                if sys.platform == "win32":
+                    try:
+                        import ctypes
+                        is_shift = bool(ctypes.windll.user32.GetKeyState(0x10) & 0x8000)
+                    except Exception:
+                        pass
+                if is_shift:
+                    _INPUT_STATE["text"] += "\n"
+                else:
+                    submit_text_input(_INPUT_STATE["text"])
             elif k == 8:   # Backspace -> Delete character
                 _INPUT_STATE["text"] = _INPUT_STATE["text"][:-1]
             elif k == 27:  # Esc -> Deactivate input bar
