@@ -1,1 +1,1 @@
-{"state": "standby", "hud_status": "IDLE", "mic_state": "MIC STANDBY", "tts_state": "", "text": "VISION ONLINE // STANDBY", "result": "", "error": "", "tts_error": "", "request_id": "", "timestamp": 1796571185.6317623}
+{"state": "activating", "hud_status": "IDLE", "mic_state": "MIC INITIALIZING", "tts_state": "", "text": "", "result": "", "error": "", "tts_error": "", "request_id": "", "timestamp": 1796571377.3363123}

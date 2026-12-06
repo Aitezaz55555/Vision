@@ -1764,6 +1764,13 @@ def main():
         cv2.imshow(WIN, img)
 
         k = cv2.waitKey(1) & 0xFF
+        try:
+            if cv2.getWindowProperty(WIN, cv2.WND_PROP_VISIBLE) < 1:
+                dispatch_hud_action("__EXIT_VISION__")
+                break
+        except cv2.error:
+            dispatch_hud_action("__EXIT_VISION__")
+            break
         sync_render_size()
 
         if _INPUT_STATE["active"]:
@@ -1808,9 +1815,9 @@ def main():
                     _INPUT_STATE["select_all"] = False
                 else:
                     _INPUT_STATE["text"] = _INPUT_STATE["text"][:-1]
-            elif k == 27:  # Esc -> Deactivate input bar
-                _INPUT_STATE["active"] = False
-                _INPUT_STATE["select_all"] = False
+            elif k == 27:  # Esc -> Close VISION cleanly
+                dispatch_hud_action("__EXIT_VISION__")
+                break
             elif 32 <= k <= 126:  # Printable ASCII characters
                 if _INPUT_STATE.get("select_all"):
                     _INPUT_STATE["text"] = chr(k)
@@ -1821,6 +1828,7 @@ def main():
             if k == ord("/"):
                 _INPUT_STATE["active"] = True
             elif k in (27, ord("q")):
+                dispatch_hud_action("__EXIT_VISION__")
                 break
             elif k in (ord("c"), ord("C")):
                 S["show_camera"] = not S.get("show_camera", True)

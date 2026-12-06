@@ -2304,6 +2304,10 @@ def _handle_hud_control_action(qtext: str):
         print("[HUD Button] Talk clicked -> Activating voice mode")
         threading.Thread(target=on_double_clap_detected, daemon=True).start()
         return True
+    if qtext == "__EXIT_VISION__":
+        print("[HUD] Window closed or Esc pressed -> Shutting down VISION cleanly...")
+        threading.Thread(target=shutdown_app, daemon=True).start()
+        return True
     if qtext == "__STOP__":
         print("[HUD Button] Stop clicked -> Triggering immediate barge-in stop")
         try:
