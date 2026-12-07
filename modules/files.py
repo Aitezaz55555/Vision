@@ -28,12 +28,10 @@ FORBIDDEN_ROOTS = [
 
 
 def is_path_safe(target_path: str) -> bool:
-    """Ensures a path does not target critical Windows system directories."""
-    abs_p = os.path.abspath(target_path).lower()
-    for forbidden in FORBIDDEN_ROOTS:
-        if abs_p.startswith(forbidden):
-            return False
-    return True
+    """Ensures a path is canonicalized, free of traversal/namespace escapes, and outside system roots."""
+    from modules.security import validate_safe_windows_path
+    ok, _ = validate_safe_windows_path(target_path)
+    return ok
 
 
 def open_folder(folder_name: str) -> Tuple[bool, str, Optional[str]]:
@@ -192,7 +190,8 @@ def find_files_matching(query: str) -> Tuple[bool, str, Optional[str]]:
         if not os.path.isdir(root):
             continue
         try:
-            for dirpath, _, filenames in os.walk(root):
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = [d for d in dirnames if d.lower() not in (".git", ".venv", "venv", "node_modules", "__pycache__")]
                 for f in filenames:
                     f_low = f.lower()
                     if search_term in f_low or (query.lower() in f_low):
@@ -205,10 +204,78 @@ def find_files_matching(query: str) -> Tuple[bool, str, Optional[str]]:
                                     pass
                             folder_name = os.path.basename(dirpath)
                             return True, f"Found your file {f} in {folder_name} and opened it for you Sir.", full_path
+        except PermissionError:
+            continue
         except Exception:
             continue
 
     return False, f"Sir, I could not find any notes or documents matching '{query}' in your Desktop, Documents, or Downloads folders.", None
+
+
+def create_safe_folder(folder_name: str, location: str = "desktop") -> Tuple[bool, str, Optional[str]]:
+    """
+    Create a folder safely in a standard user directory (Desktop, Documents, Downloads, or project).
+    Blocks forbidden system paths and handles permission errors gracefully.
+    """
+    clean_name = (folder_name or "").strip().strip("\\/\"'")
+    if not clean_name or any(ch in clean_name for ch in '<>:"|?*') or ".." in clean_name:
+        return False, "Please provide a valid folder name without special path characters, Sir.", None
+
+    base_dir = STANDARD_FOLDERS.get(location.lower().strip(), STANDARD_FOLDERS["desktop"])
+    if location.lower().strip() in ("project", "workspace"):
+        base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    target_path = os.path.abspath(os.path.join(base_dir, clean_name))
+    from modules.security import validate_safe_windows_path
+    ok_p, p_msg = validate_safe_windows_path(target_path, allowed_roots=(base_dir,))
+    if not ok_p:
+        return False, p_msg, None
+
+    if os.path.exists(target_path):
+        return True, f"The folder {clean_name} already exists.", target_path
+
+    try:
+        os.makedirs(target_path, exist_ok=False)
+        return True, f"Created folder {clean_name} in {os.path.basename(base_dir)}.", target_path
+    except PermissionError:
+        return False, f"Permission denied while creating folder {clean_name}.", None
+    except Exception as e:
+        return False, f"Could not create folder {clean_name}: {e}", None
+
+
+def get_recently_modified_files(folder: str = "project", limit: int = 5) -> Tuple[bool, str, List[str]]:
+    """Return the most recently modified files in a safe user or project directory."""
+    key = (folder or "project").lower().strip()
+    if key in ("project", "workspace", "vision", ""):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    elif key in STANDARD_FOLDERS:
+        root = STANDARD_FOLDERS[key]
+    elif os.path.isdir(folder):
+        root = folder
+    else:
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    if not is_path_safe(root) or not os.path.isdir(root):
+        return False, "Cannot inspect that directory.", []
+
+    entries: List[Tuple[float, str]] = []
+    try:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d.lower() not in (".git", ".venv", "venv", "node_modules", "__pycache__", "backups")]
+            for f in filenames:
+                fp = os.path.join(dirpath, f)
+                try:
+                    entries.append((os.path.getmtime(fp), os.path.relpath(fp, root)))
+                except OSError:
+                    continue
+    except PermissionError:
+        return False, "Permission denied while reading folder.", []
+
+    entries.sort(key=lambda x: x[0], reverse=True)
+    top = [rel for _, rel in entries[:max(1, limit)]]
+    if not top:
+        return True, "No files found in that folder.", []
+    return True, f"Recently modified files: {', '.join(top)}.", top
 
 
 def summarize_local_document(doc_query: str, summarizer_func=None) -> Tuple[bool, str]:

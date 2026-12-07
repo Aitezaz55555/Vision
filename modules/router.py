@@ -58,6 +58,27 @@ FOLLOW_UP_REGEX = re.compile(
 )
 
 
+_CHESS_BARE_MOVE_RE = re.compile(
+    r"^(?:"
+    r"(?:o-o-o|o-o|0-0-0|0-0)|"
+    r"(?:[kqrbn][a-h]?[1-8]?x?[a-h][1-8](?:=[qrbn])?[+#]?)|"
+    r"(?:[a-h](?:x[a-h])?[1-8](?:=[qrbn])?[+#]?)|"
+    r"(?:[a-h][1-8]\s*(?:to|-|\s)?\s*[a-h][1-8][qrbn]?)|"
+    r"(?:(?:knight|night|horse|bishop|rook|castle|queen|king|pawn)\s+(?:to\s+|on\s+|takes\s+|captures\s+|x\s+)?[a-h][1-8])|"
+    r"(?:castle\s+(?:king\s*side|queen\s*side)|(?:short|long|kingside|queenside)\s+castle)"
+    r")$",
+    re.I,
+)
+
+
+def _is_chess_active() -> bool:
+    try:
+        from modules.chess_engine import get_chess_manager
+        return get_chess_manager().has_active_game()
+    except Exception:
+        return False
+
+
 def clean_user_input(text: str) -> Tuple[str, str]:
     """
     Cleans raw voice transcripts:
@@ -199,6 +220,27 @@ def match_deterministic_intent(user_text: str, context: ConversationContext) -> 
         return "restart_request", {}
 
     # 6. File & Folder Intelligence
+    # Open project in VS Code (must precede generic 'code' file search)
+    m_vsc_proj = re.search(
+        r"\b(?:open|launch|start)\s+(?:my\s+)?([a-z0-9 _\-]*?)\s*project\s+in\s+(?:vs\s*code|vscode|visual studio code)\b",
+        cmd,
+        re.I,
+    )
+    if m_vsc_proj:
+        return "open_project_vscode", {"project": m_vsc_proj.group(1).strip() or "vision"}
+
+    # Create Folder
+    m_mk_folder = re.search(
+        r"\b(?:create|make|new)\s+(?:a\s+)?(?:new\s+)?folder\s+(?:named\s+|called\s+)?([a-z0-9 _\-\.]+?)(?:\s+(?:on|in)\s+(desktop|documents|downloads|project|workspace))?$",
+        cmd,
+        re.I,
+    )
+    if m_mk_folder:
+        return "create_folder", {
+            "name": m_mk_folder.group(1).strip(),
+            "location": (m_mk_folder.group(2) or "desktop").lower(),
+        }
+
     # Project Folder
     if re.search(r"\b(?:open|show|explore)\s+(?:my\s+)?(?:project|workspace|root|code)(?:\s+folder)?\b", cmd, re.I):
         return "open_folder", {"folder": "project"}
@@ -404,6 +446,35 @@ def match_deterministic_intent(user_text: str, context: ConversationContext) -> 
         return "clear_notes", {}
 
     # 9. Application and Website Management
+    # Open project in VS Code (e.g., "open my Vision project in VS Code")
+    m_vsc_proj = re.search(
+        r"\b(?:open|launch|start)\s+(?:my\s+)?([a-z0-9 _\-]*?)\s*project\s+in\s+(?:vs\s*code|vscode|visual studio code)\b",
+        cmd,
+        re.I,
+    )
+    if m_vsc_proj:
+        return "open_project_vscode", {"project": m_vsc_proj.group(1).strip() or "vision"}
+
+    # Check whether an application is running
+    m_is_run = re.search(r"\bis\s+([a-z0-9 _\-]+?)\s+(?:running|open|active)\b", cmd, re.I)
+    if m_is_run:
+        target = m_is_run.group(1).strip()
+        norm = normalize_app_name(target)
+        if norm in APP_ALIASES or norm in BUILTIN_COMMANDS:
+            return "check_app_running", {"app": norm}
+
+    # Switch between running applications / windows
+    m_switch = re.search(r"\b(?:switch\s+to|focus\s+on|focus|bring\s+up|activate)\s+(?:the\s+)?([a-z0-9 _\-]+)\b", cmd, re.I)
+    if m_switch:
+        target = m_switch.group(1).strip()
+        norm = normalize_app_name(target)
+        if norm in APP_ALIASES or norm in BUILTIN_COMMANDS:
+            return "switch_app", {"app": norm}
+
+    # Ambiguous bare app/window control ("open", "close", "switch to", "minimize")
+    if re.match(r"^(?:open|launch|close|quit|switch to|focus)$", cmd, re.I):
+        return "clarify_action", {"action": cmd}
+
     # Contextual Close ('close it', 'close that app')
     if re.search(r"\b(?:close|quit|exit|kill|band karo)\s+(?:it|that|that app|the app|that application)\b", cmd, re.I):
         resolved_app, _ = context.resolve_target("it")
@@ -432,7 +503,63 @@ def match_deterministic_intent(user_text: str, context: ConversationContext) -> 
         if norm in APP_ALIASES or norm in BUILTIN_COMMANDS:
             return "open_app", {"app": norm}
 
-    # 10. Web Search & Online Research
+    # 10. Web Search, YouTube & Email Integrations
+    # YouTube channel / video opening (distinguish channel vs video)
+    m_yt_ch = re.search(r"\b(?:open|go to|find)\s+(?:the\s+)?([a-z0-9 _\-\.]+?)\s+(?:youtube\s+channel|channel\s+on\s+youtube)\b", cmd, re.I)
+    if m_yt_ch:
+        return "youtube_open", {"query": m_yt_ch.group(1).strip(), "prefer_channel": True}
+
+    m_yt_open = re.search(r"\b(?:open|play|watch|find)\s+(.+?)\s+on\s+youtube\b", cmd, re.I)
+    if m_yt_open:
+        q_yt = m_yt_open.group(1).strip()
+        is_vid = bool(re.match(r"^(?:play|watch)\b", cmd, re.I)) or ("video" in cmd.lower())
+        return "youtube_open", {"query": q_yt, "prefer_channel": False if is_vid else None}
+
+    if re.search(r"\b(?:pause|resume)\s+(?:the\s+)?(?:video|youtube|media|music)\b", cmd, re.I):
+        act = "pause" if "pause" in cmd.lower() else "play"
+        return "media_control", {"action": act}
+    if re.search(r"\b(?:next|skip)\s+(?:video|track)\b", cmd, re.I):
+        return "media_control", {"action": "next"}
+    if re.search(r"\b(?:previous)\s+(?:video|track)\b", cmd, re.I):
+        return "media_control", {"action": "previous"}
+
+    # Gmail & Outlook OAuth Integrations
+    if re.search(r"\bconnect\s+(gmail|outlook)\b", cmd, re.I):
+        prov = "outlook" if "outlook" in cmd.lower() else "gmail"
+        return "email_connect", {"provider": prov}
+
+    if re.search(r"\b(?:how many\s+)?unread\s+(?:emails?|messages?|mails?)\b|\bunread\s+(?:in\s+)?(gmail|outlook)\b", cmd, re.I):
+        prov = "outlook" if "outlook" in cmd.lower() else "gmail"
+        return "email_unread", {"provider": prov}
+
+    m_email_q = re.search(
+        r"\b(?:search|find|check|read|show|summarize|summarise)\s+(?:my\s+)?(?:recent\s+)?(?:(gmail|outlook)\s+)?emails?(?:\s+(?:from|about|for)\s+(.+))?$",
+        cmd,
+        re.I,
+    )
+    if m_email_q:
+        prov = (m_email_q.group(1) or ("outlook" if "outlook" in cmd.lower() else "gmail")).lower()
+        q_em = (m_email_q.group(2) or "").strip()
+        return "email_list", {"provider": prov, "query": q_em}
+
+    m_email_send = re.search(
+        r"\b(?:(draft|compose)|(send))\s+(?:an?\s+)?(?:(gmail|outlook)\s+)?email\s+to\s+([^\s]+@[^\s]+)(?:\s+subject\s+(.+?))?(?:\s+(?:saying|body|message)\s+(.+))?$",
+        raw,
+        re.I,
+    )
+    if m_email_send:
+        is_draft = bool(m_email_send.group(1))
+        prov = (m_email_send.group(3) or ("outlook" if "outlook" in raw.lower() else "gmail")).lower()
+        to_addr = m_email_send.group(4).strip()
+        subj = (m_email_send.group(5) or "Message from Vision").strip()
+        body = (m_email_send.group(6) or "").strip()
+        return ("email_draft" if is_draft else "email_send_request"), {
+            "provider": prov,
+            "to": to_addr,
+            "subject": subj,
+            "body": body,
+        }
+
     last_results = getattr(context, "last_search_results", None) or []
     if last_results:
         m_ord = re.search(r"\b(?:explain|summarize|summarise|tell me (?:more )?about|what is)\s+(?:the\s+)?(first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th|\d+)\s+(?:result|source|link)\b", cmd, re.I)
@@ -480,6 +607,51 @@ def match_deterministic_intent(user_text: str, context: ConversationContext) -> 
 
     if re.search(r"\b(?:go to sleep|sleep mode|sleep now|stop listening|so jao|chup ho jao|take a break|standby|enter standby)\b", cmd, re.I):
         return "sleep", {}
+
+    # 11b. Persistent Chess Session Routing
+    if re.search(r"\b(?:start|play|new|begin)\s+(?:a\s+)?(?:new\s+)?chess(?:\s+game|\s+match)?\b", cmd, re.I) or re.match(r"^(?:let'?s\s+)?play\s+chess\b", cmd, re.I):
+        color = "black" if re.search(r"\b(?:as\s+)?black\b", cmd, re.I) else "white"
+        return "chess_new", {"user_color": color}
+
+    if re.search(r"\b(?:end|quit|stop|resign|forfeit)\s+(?:the\s+)?chess(?:\s+game|\s+match)?\b", cmd, re.I):
+        return "chess_end", {}
+
+    chess_active = _is_chess_active()
+
+    if chess_active and re.match(r"^(?:resign|i\s+resign|forfeit|end\s+game)$", cmd, re.I):
+        return "chess_end", {}
+
+    if re.search(r"\b(?:chess\s+(?:board|status|history|moves|move\s+history)|show\s+(?:the\s+)?(?:chess\s+)?board)\b", cmd, re.I) or (
+        chess_active and re.search(r"\b(?:whose\s+turn|what(?:'s| is)\s+the\s+board|move\s+history|recap\s+(?:the\s+)?moves|what\s+were\s+the\s+moves)\b", cmd, re.I)
+    ):
+        return "chess_status", {}
+
+    if re.search(r"\b(?:suggest\s+(?:a\s+)?(?:chess\s+)?move|best\s+chess\s+move)\b", cmd, re.I) or (
+        chess_active and re.search(r"\b(?:suggest\s+(?:a\s+)?move|best\s+move|what\s+should\s+i\s+play|recommend\s+(?:a\s+)?move|your\s+move)\b", cmd, re.I)
+    ):
+        return "chess_suggest", {}
+
+    m_explicit_move = re.match(r"^(?:chess\s+move|my\s+move\s+is|i\s+play|move)\s+(.+)$", raw_clean, re.I)
+    if m_explicit_move and (chess_active or "chess" in cmd):
+        return "chess_move", {"move": m_explicit_move.group(1).strip()}
+
+    if chess_active:
+        m_play = re.match(r"^(?:play\s+)?(.+)$", raw_clean, re.I)
+        cand = m_play.group(1).strip() if m_play else raw_clean
+        if _CHESS_BARE_MOVE_RE.match(cand):
+            return "chess_move", {"move": cand}
+
+    # 11c. Personalized Voice Enrollment (Personalization only, not security auth)
+    if re.search(r"\b(?:enroll|learn|register|save)\s+my\s+voice\b", cmd, re.I):
+        return "enroll_voice", {}
+
+    # 11d. Multi-step Task Controls
+    if re.search(r"\b(?:cancel|abort|stop)\s+(?:the\s+)?(?:current\s+)?task\b", cmd, re.I):
+        return "task_cancel", {}
+    if re.search(r"\bpause\s+(?:the\s+)?(?:current\s+)?task\b", cmd, re.I):
+        return "task_pause", {}
+    if re.search(r"\bresume\s+(?:the\s+)?(?:current\s+)?task\b", cmd, re.I):
+        return "task_resume", {}
 
     # 12. Conversational Questions, Explanations, and Follow-ups
     if CONVERSATIONAL_REGEX.search(cmd):

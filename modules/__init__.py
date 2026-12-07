@@ -10,12 +10,13 @@ from typing import Any
 
 __all__ = [
     "ConversationContext", "launch_application", "close_application", "normalize_app_name",
-    "find_application_path", "control_window",
+    "find_application_path", "control_window", "is_application_running",
+    "switch_to_application", "open_project_in_vscode",
     "control_volume", "get_volume_level", "adjust_brightness", "lock_workstation",
     "execute_shutdown", "get_battery_info", "get_performance_info", "get_ram_info",
     "get_running_apps", "get_system_summary", "capture_screenshot", "open_website",
     "search_web", "sanitize_url", "open_folder", "list_files_in_folder",
-    "search_and_open_file", "find_files_matching", "summarize_local_document",
+    "search_and_open_file", "find_files_matching", "summarize_local_document", "create_safe_folder", "get_recently_modified_files",
     "match_deterministic_intent", "parse_intent_with_ollama", "ClapDetector",
     "acquire_instance_lock", "release_instance_lock", "enable_startup",
     "disable_startup", "is_startup_enabled", "get_startup_status",
@@ -31,7 +32,13 @@ __all__ = [
     "get_recent_turns", "build_memory_context_prompt", "list_open_windows",
     "find_window_by_name", "focus_window", "send_shortcut", "type_text_native",
     "prepare_whatsapp_message", "execute_whatsapp_message", "prepare_whatsapp_call",
-    "execute_whatsapp_call", "open_whatsapp_chat"
+    "execute_whatsapp_call", "open_whatsapp_chat",
+    "ChessSessionManager", "get_chess_manager",
+    "SpeakerIdentifier", "get_speaker_identifier",
+    "open_youtube_target", "search_youtube", "control_media_playback",
+    "get_gmail_client", "get_outlook_client",
+    "check_permission", "log_audit_event", "redact_sensitive",
+    "TaskPlanner", "get_task_planner", "is_multistep_request", "split_multistep_clauses",
 ]
 
 _MODULE_MAP = {
@@ -41,6 +48,9 @@ _MODULE_MAP = {
     "normalize_app_name": "modules.apps",
     "find_application_path": "modules.apps",
     "control_window": "modules.apps",
+    "is_application_running": "modules.apps",
+    "switch_to_application": "modules.apps",
+    "open_project_in_vscode": "modules.apps",
     "control_volume": "modules.system",
     "get_volume_level": "modules.system",
     "adjust_brightness": "modules.system",
@@ -60,6 +70,8 @@ _MODULE_MAP = {
     "search_and_open_file": "modules.files",
     "find_files_matching": "modules.files",
     "summarize_local_document": "modules.files",
+    "create_safe_folder": "modules.files",
+    "get_recently_modified_files": "modules.files",
     "match_deterministic_intent": "modules.router",
     "parse_intent_with_ollama": "modules.router",
     "ClapDetector": "modules.clap",
@@ -112,6 +124,22 @@ _MODULE_MAP = {
     "prepare_whatsapp_call": "modules.whatsapp",
     "execute_whatsapp_call": "modules.whatsapp",
     "open_whatsapp_chat": "modules.whatsapp",
+    "ChessSessionManager": "modules.chess_engine",
+    "get_chess_manager": "modules.chess_engine",
+    "SpeakerIdentifier": "modules.voice_id",
+    "get_speaker_identifier": "modules.voice_id",
+    "open_youtube_target": "modules.youtube",
+    "search_youtube": "modules.youtube",
+    "control_media_playback": "modules.youtube",
+    "get_gmail_client": "modules.email_gmail",
+    "get_outlook_client": "modules.email_outlook",
+    "check_permission": "modules.security",
+    "log_audit_event": "modules.security",
+    "redact_sensitive": "modules.security",
+    "TaskPlanner": "modules.task_planner",
+    "get_task_planner": "modules.task_planner",
+    "is_multistep_request": "modules.task_planner",
+    "split_multistep_clauses": "modules.task_planner",
 }
 
 def __getattr__(name: str) -> Any:

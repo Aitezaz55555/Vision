@@ -427,3 +427,63 @@ def control_window(action: str) -> Tuple[bool, str]:
         return False, f"Unknown window action: {action}"
     except Exception as e:
         return False, f"Window control error: {e}"
+
+
+def is_application_running(raw_name: str) -> Tuple[bool, str]:
+    """Check whether a supported application currently has an active process."""
+    app_key = normalize_app_name(raw_name)
+    display_name = app_key.replace("vscode", "VS Code").replace("chatgpt", "ChatGPT").replace("whatsapp", "WhatsApp").title()
+    proc_targets = {t.lower() for t in APP_PROCESS_MAP.get(app_key, [f"{app_key}.exe"])}
+
+    try:
+        for proc in psutil.process_iter(["name"]):
+            pname = (proc.info.get("name") or "").lower()
+            if pname in proc_targets:
+                return True, f"{display_name} is currently running."
+    except Exception as e:
+        return False, f"Could not check running status for {display_name}: {e}"
+    return False, f"{display_name} is not currently running."
+
+
+def switch_to_application(raw_name: str) -> Tuple[bool, str]:
+    """Switch focus to a running application window by natural name."""
+    from modules.app_automation import find_window_by_name, focus_window
+
+    app_key = normalize_app_name(raw_name)
+    display_name = app_key.replace("vscode", "VS Code").replace("chatgpt", "ChatGPT").replace("whatsapp", "WhatsApp").title()
+    search_terms = [display_name, app_key] + APP_ALIASES.get(app_key, [])[:2]
+
+    for term in search_terms:
+        win = find_window_by_name(term)
+        if win and focus_window(win["hwnd"]):
+            return True, f"Switched to {display_name}."
+
+    running, _ = is_application_running(app_key)
+    if running:
+        return False, f"{display_name} is running, but I could not bring its window to the foreground."
+    return False, f"{display_name} is not currently open."
+
+
+def open_project_in_vscode(project_hint: str = "vision") -> Tuple[bool, str]:
+    """Open the Vision project (or a matched workspace folder) in VS Code safely."""
+    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    target_dir = project_root
+    hint = (project_hint or "").strip().lower()
+    if hint and hint not in ("vision", "my vision", "current", "this", ""):
+        docs_dir = os.path.expanduser("~/Documents")
+        desktop_dir = os.path.expanduser("~/Desktop")
+        for base in (project_root, docs_dir, desktop_dir):
+            cand = os.path.join(base, project_hint.strip())
+            if os.path.isdir(cand):
+                target_dir = cand
+                break
+
+    vscode_exe = find_application_path("vscode") or shutil.which("code")
+    if not vscode_exe:
+        return False, "Sorry Sir, VS Code does not appear to be installed on this computer."
+
+    try:
+        subprocess.Popen([vscode_exe, target_dir], shell=False)
+        return True, f"Opening {os.path.basename(target_dir)} in VS Code."
+    except Exception as e:
+        return False, f"Failed to open VS Code for {target_dir}: {e}"

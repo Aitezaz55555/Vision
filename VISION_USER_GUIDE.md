@@ -1,51 +1,30 @@
-# VISION AI — USER GUIDE
+# VISION AI — User Guide
 
-## 1. How to Launch VISION
-- **Standard Console Launch (Recommended):** Double-click `run_vision.bat` in the `Vision` folder. It activates `.venv`, checks local Ollama, and launches `vision.py` and `interface.py`.
-- **Silent Windowless Launch:** Double-click `run_vision_silent.vbs` (or `VISION AI.lnk` in the `Vision` folder).
-- **Portable USB Launch:** Double-click `run_vision_portable.bat` when running from an external drive.
-- **Auto-Start with Windows:** Run `manage_startup.bat` to check status, enable, or disable silent Windows startup.
+## 1. Starting & Stopping Vision
+- **Desktop Shortcut:** Double-click **VISION AI** on your Desktop (`VISION AI.lnk`) for silent launch.
+- **Terminal Launcher:** Run `run_vision.bat` (or `run_vision_portable.bat` on USB).
+- **Background Standby Mode:** Run `.venv\Scripts\pythonw.exe vision.py --background` to keep Vision listening in standby without opening the full HUD until you double-clap or say `"Hey Vision"`.
+- **Stopping Vision:** Press `Esc` or close the HUD window, say `"Stop Vision"` / `"Exit Vision"`, or run `stop_vision.bat`.
 
-## 2. How to Activate Voice Mode
-- **Wake Phrase:** While in standby (`CLAP DETECTION ACTIVE`), say **"Hey Vision"** (or **"Vision"**).
-- **Double-Clap:** Clap twice crisply (~0.12s to 0.85s apart).
-- **Keyboard:** Press **Enter** or **Space** in the console window (when launched via `run_vision.bat`).
-- **HUD Button:** Click **[TALK]** on the holographic input bar.
+## 2. Enabling Automatic Windows Startup
+- Run `manage_startup.bat` and choose **Enable Startup**, or say `"Enable startup"` to Vision.
 
-## 3. How to Use Typed Input
-- Click the holographic input bar at the bottom of the HUD window, type your message or question, and press **Enter** (or click **[SEND]**).
-- Use **Shift+Enter** for multi-line input, **[CLR]** to clear, and **[STOP]** (or **Esc**) to interrupt speech immediately.
+## 3. Double-Clap & Voice Activation
+- When in standby, **double-clap** or say **"Hey Vision"** (or **"Vision"**) to activate active listening.
+- While Vision is speaking, say **"Stop"** (or click **STOP** on the HUD) for immediate barge-in interruption.
+- Say **"Enroll my voice"** after speaking a normal sentence to personalize speaker recognition.
 
-## 4. How to Use Hand Tracking & Gestures
-- Ensure your webcam is connected (top-left `HAND OPTICS` PIP shows the mirrored feed; press **`C`** to toggle PIP visibility, **`F`** for fullscreen).
-- **Move Hand:** Pans/tilts the hologram smoothly; moving closer/farther subtly zooms.
-- **Open Palm:** Triggers a particle burst.
-- **Closed Fist:** Damps hologram rotation (`FIST_LOCK`).
-- **Index Point:** Displays the holographic pointer reticle at your fingertip.
-- **Pinch (Thumb + Index):** Triggers a cyan ripple (`PINCH_SELECT`).
-- **Two Fingers / Swipe Left or Right:** Pulses or spins the hologram.
+## 4. Using the Holographic Search / Chat Input
+- Click anywhere inside the bottom input bar (or press `/`) to focus it.
+- **Click** anywhere in your text to place the cursor; use **Left / Right / Home / End** to move, **Shift + Left / Right** to select, **Ctrl+A / Ctrl+C / Ctrl+X / Ctrl+V** for clipboard operations, **Shift+Enter** for a new line, and **Enter** (or **SEND**) to submit.
 
-## 5. How to Use Web Search
-- Ask or type a search query such as:
-  - *"Search for the latest Python release notes"*
-  - *"Look up MediaPipe HandLandmarker documentation"*
-- Follow-up with *"Explain the second result"* or *"Open the official documentation"*.
-- Results and `Sources:` are wrapped and displayed in the HUD chat overlay.
+## 5. Key Voice & Text Commands
+- **Memory & Chess:** `"Remember that I prefer ..."`, `"What do you remember?"`, `"Play chess"`, `"e4"`, `"g1 to f3"`, `"Whose turn is it?"`, `"Suggest a move"`, `"Resign chess"`.
+- **Windows & Files:** `"Open Chrome"`, `"Switch to Notepad"`, `"Is Chrome running?"`, `"Open my Vision project in VS Code"`, `"Create a folder named StudyNotes"`, `"Set volume to 40"`, `"Take a screenshot"`, `"Minimize window"`.
+- **Internet & YouTube:** `"Search for Python 3.13 features"`, `"Open Munnabhai Gaming on YouTube"`, `"Pause video"`.
+- **Multi-Step Tasks:** `"Open Chrome, search for Python tutorials and open the best result"`, `"Cancel task"`, `"Pause task"`, `"Resume task"`.
 
-## 6. How Persistent Memory Works
-- **Save:** *"Remember that my preferred programming language is Python."*
-- **Recall:** *"What is my preferred programming language?"*
-- **Update / Correct:** *"Change my preferred programming language to Java."*
-- **Forget:** *"Forget my programming language preference."*
-- **Clear All:** *"Clear all memories"* (requires explicit `"yes"` confirmation).
-- Memories are stored locally in `data\vision_memory.db` and persist across restarts.
-
-## 7. How to Shut Down VISION
-- Say **"Exit Vision"** / **"Shutdown Vision"**, press **Ctrl+C** in the `run_vision.bat` console, close the HUD window, or run **`stop_vision.bat`** to cleanly stop all VISION-owned processes.
-
-## 8. Troubleshooting
-- **Run System Diagnostics:** `.venv\Scripts\python.exe -m modules.diagnostics --hardware`
-- **Check Logs:** Inspect `data\logs\vision.log`.
-- **Ollama Not Responding:** Ensure Ollama is running (`ollama serve`) and `llama3.2:1b` is installed (`ollama pull llama3.2:1b`).
-- **Microphone Not Detecting / Too Sensitive:** Check Windows default recording device and `min_energy_threshold` / `microphone_device_index` in `vision_config.json`.
-- **Webcam Not Showing:** Ensure no other app is locking the camera and `hand_tracking_enabled` is `true` in `vision_config.json`.
+## 6. Connecting Gmail & Outlook
+- **Gmail:** Place your Google Cloud Desktop OAuth JSON at `data/oauth/gmail_credentials.json`, then say `"Connect Gmail"`.
+- **Outlook:** Place `{"client_id": "<your-azure-app-id>"}` at `data/oauth/outlook_credentials.json`, then say `"Connect Outlook"`.
+- **Usage:** `"How many unread emails do I have?"`, `"Check my emails"`, `"Draft an email to ... subject ... saying ..."`, `"Send an email to ..."` (always requires explicit `Yes` confirmation).

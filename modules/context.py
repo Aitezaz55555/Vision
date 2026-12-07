@@ -6,12 +6,13 @@ safety confirmation flows for sensitive operations.
 """
 
 import time
-from typing import Optional, Dict, Any, Tuple
+from typing import Optional, Dict, Any, Tuple, Callable
 
 
 class ConversationContext:
-    def __init__(self, max_history: int = 6):
+    def __init__(self, max_history: int = 6, clock: Optional[Callable[[], float]] = None):
         self.max_history = max_history
+        self._clock: Callable[[], float] = clock or time.monotonic
         self.last_action: Optional[str] = None
         self.last_app: Optional[str] = None
         self.last_site: Optional[str] = None
@@ -25,28 +26,43 @@ class ConversationContext:
         
         # Pending confirmation for sensitive/destructive operations
         self.pending_confirmation: Optional[Dict[str, Any]] = None
+        self.expired_confirmation: Optional[Dict[str, Any]] = None
         
         # Chronological turn history: list of dicts with timestamp, user, vision, intent
         self.turns = []
 
-    def set_confirmation(self, action_type: str, callback_args: Dict[str, Any], prompt_msg: str):
-        """Arm a sensitive action requiring explicit user confirmation."""
+    def set_confirmation(self, action_type: str, callback_args: Dict[str, Any], prompt_msg: str, timeout_sec: float = 30.0):
+        """Arm a sensitive action requiring explicit user confirmation before monotonic deadline."""
+        now_m = self._clock()
+        self.expired_confirmation = None
         self.pending_confirmation = {
             "type": action_type,
             "args": callback_args,
             "prompt": prompt_msg,
-            "armed_at": time.time(),
+            "armed_at": now_m,
+            "deadline": now_m + float(timeout_sec),
         }
 
     def clear_confirmation(self):
         """Disarm any pending confirmation."""
         self.pending_confirmation = None
 
+    def consume_expired_confirmation(self) -> Optional[Dict[str, Any]]:
+        """Return and clear the most recently expired confirmation, if any."""
+        exp = self.expired_confirmation
+        self.expired_confirmation = None
+        return exp
+
     def has_pending_confirmation(self, timeout_sec: float = 30.0) -> bool:
-        """Returns True if a confirmation is waiting and has not expired."""
+        """Returns True if a confirmation is waiting and its monotonic deadline has not passed."""
         if not self.pending_confirmation:
             return False
-        if time.time() - self.pending_confirmation.get("armed_at", 0) > timeout_sec:
+        now_m = self._clock()
+        deadline = self.pending_confirmation.get("deadline")
+        if deadline is None:
+            deadline = self.pending_confirmation.get("armed_at", 0) + float(timeout_sec)
+        if now_m > deadline:
+            self.expired_confirmation = self.pending_confirmation
             self.pending_confirmation = None
             return False
         return True

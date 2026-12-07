@@ -28,28 +28,11 @@ KNOWN_WEBSITES = {
 
 def sanitize_url(raw_url: str) -> Optional[str]:
     """
-    Validates and sanitizes a URL before opening.
+    Validates and sanitizes a URL before opening using strict URL parsing.
     Rejects dangerous schemes like javascript:, data:, file:, etc.
     """
-    cleaned = raw_url.strip()
-    if not cleaned:
-        return None
-
-    # Block dangerous schemes
-    lowered = cleaned.lower()
-    if lowered.startswith(("javascript:", "data:", "vbscript:", "file:", "powershell:")):
-        return None
-
-    if not (lowered.startswith("http://") or lowered.startswith("https://")):
-        cleaned = "https://" + cleaned
-
-    try:
-        parsed = urllib.parse.urlparse(cleaned)
-        if parsed.scheme in ("http", "https") and parsed.netloc:
-            return cleaned
-    except Exception:
-        pass
-    return None
+    from modules.security import validate_safe_url
+    return validate_safe_url(raw_url)
 
 
 def open_website(site_or_url: str) -> Tuple[bool, str, Optional[str]]:

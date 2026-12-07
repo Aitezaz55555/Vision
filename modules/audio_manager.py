@@ -86,6 +86,18 @@ class AudioInputManager:
         self._last_mic_error = ""
         self._active_device_index: Optional[int] = None
         self._active_device_name: str = ""
+        self.last_audio_data: Optional[sr.AudioData] = None
+        self.last_speaker_info: Dict[str, Any] = {"status": "unenrolled", "is_owner": None, "similarity": 0.0, "is_security_auth": False}
+
+    def get_mic_health(self) -> Dict[str, Any]:
+        """Return accurate microphone health without reporting false active status."""
+        return {
+            "ok": not bool(self._last_mic_error),
+            "device_index": self._active_device_index,
+            "device_name": self._active_device_name,
+            "last_error": self._last_mic_error,
+            "standby_active": bool(self._standby_enabled and self._stream is not None),
+        }
 
     def _emit_state(self, state: str, mic_state: str = "", text: str = "", error: str = ""):
         if self.state_callback:
@@ -196,6 +208,7 @@ class AudioInputManager:
                     frames_per_buffer=self.chunk,
                 )
                 self._last_mic_error = ""
+                self.clap_detector.device_index = idx
                 return True
             except Exception as e:
                 self._last_mic_error = f"Microphone open failed: {e}"
@@ -372,10 +385,14 @@ class AudioInputManager:
                         timeout=max(1, int(timeout)),
                         phrase_time_limit=max(1, int(phrase_time)),
                     )
+                    self._last_mic_error = ""
+                    self.last_audio_data = audio
             except sr.WaitTimeoutError:
+                self._last_mic_error = ""
                 return {"ok": False, "text": "", "engine": "none", "status": "timeout", "reason": "no_speech", "error": ""}
             except Exception as e:
                 invalidate_device_cache()
+                self._active_device_index = None
                 self._last_mic_error = f"Microphone error: {e}"
                 self._emit_state("mic_error", mic_state="MIC ERROR", error=self._last_mic_error)
                 return {"ok": False, "text": "", "engine": "none", "status": "mic_error", "reason": "mic_unavailable", "error": self._last_mic_error}
@@ -384,7 +401,20 @@ class AudioInputManager:
         time.sleep(0.03)
         self._emit_state("transcribing", mic_state="TRANSCRIBING")
 
+        # Non-blocking lightweight speaker personalization (never blocks or acts as security auth)
+        try:
+            from modules.voice_id import get_speaker_identifier
+            sp_id = get_speaker_identifier()
+            if sp_id.is_enrolled():
+                pcm16 = audio.get_raw_data(convert_rate=16000, convert_width=2)
+                self.last_speaker_info = sp_id.identify(pcm16, sample_rate=16000)
+            else:
+                self.last_speaker_info = {"status": "unenrolled", "is_owner": None, "similarity": 0.0, "is_security_auth": False}
+        except Exception:
+            self.last_speaker_info = {"status": "uncertain", "is_owner": None, "similarity": 0.0, "is_security_auth": False}
+
         res = transcribe_audio_detailed(self.recognizer, audio, prefer_local=True)
+        res["speaker"] = self.last_speaker_info
         if res["ok"]:
             self._emit_state("transcription_complete", mic_state="TRANSCRIPTION COMPLETE", text=res["text"])
         elif res["status"] in ("network_error", "model_unavailable", "timeout", "error"):

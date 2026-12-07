@@ -17,4 +17,7 @@ data/logs/*
 *.db-wal
 *.db-shm
 data/user_query.json
+data/backups/
+data/oauth/
+data/voice_profile.json
 scratch/

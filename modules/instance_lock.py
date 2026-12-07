@@ -1,7 +1,8 @@
 """
 VISION AI - Single Instance Lock
 Ensures only one instance of VISION AI runs at a time on Windows.
-Prevents multiple background processes from contending for the microphone or audio stream.
+Uses a Windows named mutex with use_last_error=True (ctypes.get_last_error())
+so ERROR_ALREADY_EXISTS (183) is reliably detected across separate processes.
 """
 
 import sys
@@ -18,7 +19,6 @@ def acquire_instance_lock(mutex_name: str = "VisionAI_Assistant_SingleInstance_M
     global _mutex_handle
 
     if not sys.platform.startswith("win"):
-        # On non-Windows platforms, use a lockfile
         lock_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "vision.lock")
         os.makedirs(os.path.dirname(lock_file), exist_ok=True)
         try:
@@ -34,23 +34,31 @@ def acquire_instance_lock(mutex_name: str = "VisionAI_Assistant_SingleInstance_M
         import ctypes
         from ctypes import wintypes
 
-        kernel32 = ctypes.windll.kernel32
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
         ERROR_ALREADY_EXISTS = 183
 
-        # Create named mutex
+        ctypes.set_last_error(0)
         handle = kernel32.CreateMutexW(None, False, mutex_name)
-        last_error = kernel32.GetLastError()
+        last_error = ctypes.get_last_error()
 
         if last_error == ERROR_ALREADY_EXISTS:
             if handle:
                 kernel32.CloseHandle(handle)
             return False
 
+        if not handle:
+            return False
+
         _mutex_handle = handle
         return True
     except Exception as e:
-        print(f"[InstanceLock] Warning checking mutex: {e}")
-        return True
+        print(f"[InstanceLock] Critical: failed to initialize single-instance mutex: {e}")
+        return False
 
 
 def release_instance_lock():

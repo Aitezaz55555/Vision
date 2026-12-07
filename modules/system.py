@@ -147,18 +147,29 @@ def lock_workstation() -> Tuple[bool, str]:
     return False, "Failed to lock the computer."
 
 
-def execute_shutdown(restart: bool = False) -> Tuple[bool, str]:
-    """Executes safe system shutdown or restart (after confirmation)."""
+def execute_shutdown(restart: bool = False, timeout_sec: float = 5.0) -> Tuple[bool, str]:
+    """Executes safe system shutdown or restart (after confirmation) and verifies command outcome."""
     if sys.platform.startswith("win"):
         flag = "/r" if restart else "/s"
         action = "restarting" if restart else "shutting down"
         try:
             # 30 second grace timer allowing user to abort via 'shutdown /a' if needed
-            subprocess.run(["shutdown", flag, "/t", "30"], check=True)
-            return True, f"Windows is {action} in 30 seconds. Goodbye Sir."
+            res = subprocess.run(
+                ["shutdown", flag, "/t", "30"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+            )
+            if res.returncode == 0:
+                return True, f"Windows is {action} in 30 seconds. Goodbye Sir."
+            err_detail = (res.stderr or res.stdout or f"exit code {res.returncode}").strip()
+            return False, f"System {action} failed ({err_detail})."
+        except subprocess.TimeoutExpired:
+            return False, f"System {action} command timed out."
         except Exception as e:
             return False, f"Could not execute system {action}: {e}"
-    return False, "Shutdown command is not supported on this platform."
+    return False, "Shutdown command is not supported on platform."
 
 
 # ==================== BATTERY & HARDWARE PERFORMANCE ==================== #

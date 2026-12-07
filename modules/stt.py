@@ -454,4 +454,5 @@ def configure_audio_recognizer(recognizer: sr.Recognizer, config: Optional[Dict[
     recognizer.dynamic_energy_adjustment_damping = 0.15
     recognizer.dynamic_energy_ratio = 1.35
     recognizer.energy_threshold = int(cfg.get("energy_threshold", 250))
+    recognizer.operation_timeout = float(cfg.get("stt_timeout_sec", 6.0))
     return recognizer

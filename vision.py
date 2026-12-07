@@ -57,11 +57,12 @@ import speech_recognition as sr
 from modules import (
     ConversationContext,
     launch_application, close_application, normalize_app_name, find_application_path, control_window,
+    is_application_running, switch_to_application, open_project_in_vscode,
     control_volume, get_volume_level, adjust_brightness,
     lock_workstation, execute_shutdown, get_battery_info,
     get_performance_info, get_ram_info, get_running_apps, get_system_summary, capture_screenshot,
     open_website, search_web, sanitize_url,
-    open_folder, list_files_in_folder, search_and_open_file, find_files_matching, summarize_local_document,
+    open_folder, list_files_in_folder, search_and_open_file, find_files_matching, summarize_local_document, create_safe_folder, get_recently_modified_files,
     match_deterministic_intent, parse_intent_with_ollama,
     ClapDetector, acquire_instance_lock, release_instance_lock,
     enable_startup, disable_startup, is_startup_enabled, get_startup_status,
@@ -75,7 +76,13 @@ from modules import (
     append_conversation_turn as db_append_turn, build_memory_context_prompt as db_build_prompt,
     list_open_windows, find_window_by_name, focus_window, send_shortcut, type_text_native,
     prepare_whatsapp_message, execute_whatsapp_message, prepare_whatsapp_call, execute_whatsapp_call,
-    open_whatsapp_chat
+    open_whatsapp_chat,
+    get_chess_manager,
+    get_speaker_identifier,
+    open_youtube_target, control_media_playback,
+    get_gmail_client, get_outlook_client,
+    check_permission, log_audit_event,
+    get_task_planner, is_multistep_request,
 )
 from modules.memory_db import (
     save_memory_detailed as db_save_memory_detailed,
@@ -1248,7 +1255,7 @@ dictation_active = False
 def enter_active_mode():
     global conversation_mode
     conversation_mode = True
-    set_vision_state("listening", mic_state="MICROPHONE ACTIVE")
+    set_vision_state("activating", mic_state="MIC INITIALIZING")
 
 
 def exit_active_mode():
@@ -1288,7 +1295,10 @@ def run_active_listening_loop():
                         set_vision_state("dictation", mic_state="LISTENING")
                 else:
                     silence_count += 1
-                    if silence_count >= max_silence:
+                    health = audio_manager.get_mic_health()
+                    if not health["ok"]:
+                        time.sleep(0.45)
+                    elif silence_count >= max_silence:
                         print("[Active mode] Inactivity timeout. Returning to background standby.")
                         exit_active_mode()
                         break
@@ -1306,7 +1316,10 @@ def run_active_listening_loop():
                     time.sleep(0.12)
                 else:
                     silence_count += 1
-                    if silence_count >= max_silence:
+                    health = audio_manager.get_mic_health()
+                    if not health["ok"]:
+                        time.sleep(0.45)
+                    elif silence_count >= max_silence:
                         print("[Active mode] Inactivity timeout. Returning to background standby.")
                         exit_active_mode()
                         break
@@ -1508,6 +1521,16 @@ def ask_followup(question, timeout=8, phrase_time=8):
 def execute_intent(intent, args, original_command):
     reply = ""
 
+    # Execution-boundary capability & argument enforcement
+    allowed, perm_msg, _ = check_permission(
+        intent,
+        args if isinstance(args, dict) else {},
+        raw_text=str(original_command or ""),
+    )
+    if not allowed:
+        speak(perm_msg)
+        return perm_msg
+
     # Windows Applications
     if intent == "open_app":
         app_target = args.get("app", "")
@@ -1519,6 +1542,38 @@ def execute_intent(intent, args, original_command):
         app_target = args.get("app", "")
         ok, reply = close_application(app_target)
         context.update_action("close_app", {"app": app_target}, reply)
+        speak(reply)
+
+    elif intent == "switch_app":
+        app_target = args.get("app", "")
+        ok, reply = switch_to_application(app_target)
+        if ok:
+            context.update_action("open_app", {"app": app_target}, reply)
+        speak(reply)
+
+    elif intent == "check_app_running":
+        app_target = args.get("app", "")
+        running, reply = is_application_running(app_target)
+        speak(reply)
+
+    elif intent == "open_project_vscode":
+        proj = args.get("project", "vision")
+        ok, reply = open_project_in_vscode(proj)
+        if ok:
+            context.update_action("open_app", {"app": "vscode"}, reply)
+        speak(reply)
+
+    elif intent == "create_folder":
+        fname = args.get("name", "")
+        loc = args.get("location", "desktop")
+        ok, reply, path = create_safe_folder(fname, location=loc)
+        if ok and path:
+            context.update_action("open_folder", {"folder": path}, reply)
+        speak(reply)
+
+    elif intent == "clarify_action":
+        act = args.get("action", "do that")
+        reply = f"Which application or target would you like me to {act}, Sir?"
         speak(reply)
 
     # Browser & Web
@@ -2131,6 +2186,159 @@ def execute_intent(intent, args, original_command):
         reply = f"Clap detection sensitivity adjusted to {lvl} Sir."
         speak(reply)
 
+    elif intent == "chess_new":
+        cm = get_chess_manager()
+        res = cm.start_new_game(user_color=args.get("user_color", "white"))
+        if res.get("vision_opening_move"):
+            reply = (
+                f"New chess game started, Sir. You are playing {res['user_color'].title()} and I am playing {res['vision_color'].title()}. "
+                f"I open with {res['vision_opening_move']}. It is now {res['turn'].title()}'s turn."
+            )
+        else:
+            reply = (
+                f"New chess game started, Sir. You are playing {res['user_color'].title()} and I am playing {res['vision_color'].title()}. "
+                f"It is {res['turn'].title()}'s turn. Please make your opening move."
+            )
+        speak(reply)
+
+    elif intent == "chess_move":
+        cm = get_chess_manager()
+        res = cm.apply_move(args.get("move", ""), auto_reply=True)
+        if not res.get("ok"):
+            reply = res.get("message", "Could not process that chess move, Sir.")
+        else:
+            parts = [f"Move recorded: {res['user_move_san']}."]
+            if res.get("vision_move_san"):
+                parts.append(f"I reply with {res['vision_move_san']}.")
+            if res.get("game_over"):
+                parts.append(f"Game over ({res.get('termination', 'finished')}), result {res.get('result', '*')}.")
+            else:
+                if res.get("in_check"):
+                    parts.append("Check!")
+                parts.append(f"It is {res['turn'].title()}'s turn.")
+            reply = " ".join(parts)
+        speak(reply)
+
+    elif intent == "chess_status":
+        cm = get_chess_manager()
+        st = cm.get_status()
+        if not st.get("active"):
+            reply = st.get("message", "No active chess game, Sir.")
+        else:
+            chk = " You are in check." if st.get("in_check") else ""
+            reply = (
+                f"Chess game #{st['game_id']} is active. Turn: {st['turn']}.{chk} "
+                f"Move history: {st['history_pgn']}"
+            )
+        speak(reply)
+
+    elif intent == "chess_suggest":
+        cm = get_chess_manager()
+        sug = cm.suggest_move()
+        if not sug.get("ok"):
+            reply = sug.get("message", "Unable to suggest a move right now, Sir.")
+        else:
+            reply = f"For {sug['turn']} in the current position, I recommend {sug['suggested_san']} ({sug['suggested_uci']})."
+        speak(reply)
+
+    elif intent == "chess_end":
+        cm = get_chess_manager()
+        res = cm.end_game(reason="user_ended")
+        reply = res.get("message", "Chess game ended, Sir.")
+        speak(reply)
+
+    elif intent == "enroll_voice":
+        ad = getattr(audio_manager, "last_audio_data", None)
+        if ad is None:
+            reply = "Please speak a short sentence first so I can sample your voice, Sir."
+        else:
+            pcm16 = ad.get_raw_data(convert_rate=16000, convert_width=2)
+            ok, msg = get_speaker_identifier().enroll_sample(pcm16, sample_rate=16000)
+            reply = f"{msg} Note that voice recognition is for personalization only, Sir." if ok else msg
+        speak(reply)
+
+    elif intent == "youtube_open":
+        q_yt = args.get("query", "")
+        pref = args.get("prefer_channel", None)
+        ok, reply, info = open_youtube_target(q_yt, prefer_channel=pref)
+        if ok and info:
+            context.update_action("open_site", {"site": "youtube"}, reply)
+        speak(reply)
+
+    elif intent == "media_control":
+        ok, reply = control_media_playback(args.get("action", "play_pause"))
+        speak(reply)
+
+    elif intent == "email_connect":
+        prov = args.get("provider", "gmail")
+        client = get_outlook_client() if prov == "outlook" else get_gmail_client()
+        res = client.authenticate()
+        reply = res.get("message", "Authentication check complete.")
+        speak(reply)
+
+    elif intent == "email_unread":
+        prov = args.get("provider", "gmail")
+        client = get_outlook_client() if prov == "outlook" else get_gmail_client()
+        res = client.get_unread_count()
+        reply = res.get("message", "Could not check unread emails.")
+        speak(reply)
+
+    elif intent == "email_list":
+        prov = args.get("provider", "gmail")
+        q_em = args.get("query", "")
+        client = get_outlook_client() if prov == "outlook" else get_gmail_client()
+        res = client.list_recent_emails(query=q_em, limit=5)
+        if not res.get("ok"):
+            reply = res.get("message", "Could not retrieve emails.")
+        elif not res.get("emails"):
+            reply = res.get("message", "No matching emails found.")
+        else:
+            lines = [f"{i+1}. From {e['from']}: {e['subject']}" for i, e in enumerate(res["emails"])]
+            reply = f"{res['message']} " + " | ".join(lines)
+        speak(reply)
+
+    elif intent == "email_draft":
+        prov = args.get("provider", "gmail")
+        client = get_outlook_client() if prov == "outlook" else get_gmail_client()
+        res = client.create_draft(args.get("to", ""), args.get("subject", ""), args.get("body", ""))
+        reply = res.get("message", "Could not create email draft.")
+        speak(reply)
+
+    elif intent == "email_send_request":
+        prov = args.get("provider", "gmail")
+        client = get_outlook_client() if prov == "outlook" else get_gmail_client()
+        prep = client.prepare_send_email(args.get("to", ""), args.get("subject", ""), args.get("body", ""))
+        context.set_confirmation(prep["action"], prep, prep["prompt"])
+        reply = prep["prompt"]
+        speak(reply)
+
+    elif intent == "recent_files":
+        ok, reply, _ = get_recently_modified_files(args.get("folder", "project"), limit=5)
+        speak(reply)
+
+    elif intent == "task_cancel":
+        ok, reply = get_task_planner().cancel_active()
+        speak(reply)
+
+    elif intent == "task_pause":
+        ok, reply = get_task_planner().pause_active()
+        speak(reply)
+
+    elif intent == "task_resume":
+        planner = get_task_planner()
+        if planner.paused_task:
+            res = planner.execute_plan(
+                planner.paused_task.goal,
+                context,
+                lambda i, a, c: execute_intent(i, a, c),
+                state_callback=set_vision_state,
+                task_run=planner.paused_task,
+            )
+            reply = res.get("summary", "Task resumed.")
+        else:
+            reply = "There is no paused multi-step task to resume, Sir."
+        speak(reply)
+
     elif intent == "sleep":
         reply = "Understood Sir. Entering standby mode. Say Hey Vision or clap twice to wake me up."
         speak(reply)
@@ -2151,30 +2359,66 @@ def process_command(command, input_method="voice", request_id=""):
     if not original:
         return
     try:
-        # 1. Resolve pending confirmations for sensitive actions (WhatsApp, shutdown, etc.)
-        if context.has_pending_confirmation():
+        # 1. Resolve pending confirmations (or detect genuine monotonic expiration)
+        if not context.has_pending_confirmation():
+            exp_conf = context.consume_expired_confirmation()
+            if exp_conf is not None:
+                planner = get_task_planner()
+                if planner.paused_task and planner.paused_task.pending_step_index is not None:
+                    planner.complete_pending_confirmation(
+                        approved=False, ok=False, message="Confirmation timed out.", status="timeout"
+                    )
+                log_audit_event("confirm_timeout", actor=input_method, target=str(exp_conf.get("type")), status="timeout")
+                timeout_msg = "Your previous confirmation request timed out, Sir. Please issue the command again if you still want to proceed."
+                set_vision_state("response_ready", text=original, result=timeout_msg, request_id=request_id, hud_status="RESPONSE READY")
+                speak(timeout_msg)
+                return
+        else:
             ans = original.lower().strip(" .!?,")
             if ans in ("yes", "confirm", "proceed", "sure", "do it", "yeah", "yep", "haan", "theek hai"):
                 conf = context.pending_confirmation
                 act = conf.get("type")
                 args = conf.get("args", {})
                 context.clear_confirmation()
+
+                _conf_intent_map = {
+                    "whatsapp_call": "whatsapp_call",
+                    "whatsapp_send_message": "whatsapp_message",
+                    "shutdown": "shutdown_request",
+                    "restart": "restart_request",
+                    "gmail_send": "email_send_request",
+                    "outlook_send": "email_send_request",
+                    "clear_all_memory": "clear_memory",
+                }
+                perm_intent = _conf_intent_map.get(act, "")
+                allowed, perm_msg, _ = check_permission(perm_intent, args if isinstance(args, dict) else {}, raw_text=original)
+                if not allowed:
+                    log_audit_event("confirm_revalidation", actor=input_method, target=str(act), status="blocked", details={"error": perm_msg})
+                    get_task_planner().complete_pending_confirmation(approved=True, ok=False, message=perm_msg, status="failed")
+                    set_vision_state("error", text=original, result=perm_msg, request_id=request_id, hud_status="BLOCKED")
+                    speak(perm_msg)
+                    return
+
+                ok_exec, msg_exec, st_exec = False, "", "failed"
                 if act == "whatsapp_call":
-                    ok, reply = execute_whatsapp_call(args.get("contact", ""), args.get("phone"))
-                    set_vision_state("response_ready", text=original, result=reply, request_id=request_id, hud_status="RESPONSE READY")
-                    speak(reply)
+                    ok_exec, msg_exec = execute_whatsapp_call(args.get("contact", ""), args.get("phone"))
+                    st_exec = "completed" if ok_exec else "failed"
                 elif act == "whatsapp_send_message":
-                    ok, reply = execute_whatsapp_message(args.get("contact", ""), args.get("message", ""), args.get("phone"))
-                    set_vision_state("response_ready", text=original, result=reply, request_id=request_id, hud_status="RESPONSE READY")
-                    speak(reply)
-                elif act == "shutdown":
-                    set_vision_state("response_ready", text=original, result="Shutting down workstation now, Sir.", request_id=request_id, hud_status="RESPONSE READY")
-                    speak("Shutting down workstation now, Sir.")
-                    execute_shutdown()
-                elif act == "restart":
-                    set_vision_state("response_ready", text=original, result="Restarting workstation now, Sir.", request_id=request_id, hud_status="RESPONSE READY")
-                    speak("Restarting workstation now, Sir.")
-                    subprocess.run(["shutdown", "/r", "/t", "3"], check=False)
+                    ok_exec, msg_exec = execute_whatsapp_message(args.get("contact", ""), args.get("message", ""), args.get("phone"))
+                    st_exec = "completed" if ok_exec else "failed"
+                elif act in ("shutdown", "restart"):
+                    ok_exec, msg_exec = execute_shutdown(restart=(act == "restart"))
+                    st_exec = "completed" if ok_exec else "failed"
+                elif act == "gmail_send":
+                    res = get_gmail_client().execute_send_email(args.get("to", ""), args.get("subject", ""), args.get("body", ""))
+                    ok_exec = bool(res.get("ok"))
+                    msg_exec = res.get("message", "Gmail send processed.")
+                    st_exec = "completed" if ok_exec else ("uncertain" if res.get("status") == "network_error" else "failed")
+                elif act == "outlook_send":
+                    res = get_outlook_client().execute_send_email(args.get("to", ""), args.get("subject", ""), args.get("body", ""))
+                    ok_exec = bool(res.get("ok"))
+                    msg_exec = res.get("message", "Outlook send processed.")
+                    st_exec = "completed" if ok_exec else ("uncertain" if res.get("status") == "network_error" else "failed")
                 elif act == "clear_all_memory":
                     cleared_cnt = db_clear_all_memories(reason="user_confirmed_clear_all")
                     mem = load_memory()
@@ -2182,12 +2426,19 @@ def process_command(command, input_method="voice", request_id=""):
                     mem["notes"] = []
                     mem["project_notes"] = []
                     save_memory(mem)
-                    msg = f"All persistent memories ({cleared_cnt} records) have been cleared consistently, Sir."
-                    set_vision_state("response_ready", text=original, result=msg, request_id=request_id, hud_status="RESPONSE READY")
-                    speak(msg)
+                    ok_exec = True
+                    msg_exec = f"All persistent memories ({cleared_cnt} records) have been cleared consistently, Sir."
+                    st_exec = "completed"
+
+                log_audit_event("confirm_execute", actor=input_method, target=str(act), status=st_exec)
+                get_task_planner().complete_pending_confirmation(approved=True, ok=ok_exec, message=msg_exec, status=st_exec)
+                hud_st = "RESPONSE READY" if ok_exec else "ERROR"
+                set_vision_state("response_ready" if ok_exec else "error", text=original, result=msg_exec, request_id=request_id, hud_status=hud_st)
+                speak(msg_exec)
                 return
             elif ans in ("no", "cancel", "stop", "abort", "nah", "mat karo"):
                 context.clear_confirmation()
+                get_task_planner().complete_pending_confirmation(approved=False, ok=False, message="Operation cancelled, Sir.", status="cancelled")
                 set_vision_state("response_ready", text=original, result="Operation cancelled, Sir.", request_id=request_id, hud_status="RESPONSE READY")
                 speak("Operation cancelled, Sir.")
                 return
@@ -2201,12 +2452,43 @@ def process_command(command, input_method="voice", request_id=""):
         set_vision_state("processing", text=original, request_id=request_id, hud_status="PROCESSING")
         db_append_turn("user", original, input_method=input_method)
 
+        # 3. Multi-step Autonomous Task Execution (for compound commands)
+        if is_multistep_request(original):
+            allowed, perm_msg, _ = check_permission("task_plan", {}, raw_text=original)
+            if not allowed:
+                set_vision_state("error", text=original, result=perm_msg, request_id=request_id, hud_status="BLOCKED")
+                speak(perm_msg)
+                return
+            log_audit_event("task_plan_start", actor=input_method, target=original, status="started")
+            plan_res = get_task_planner().execute_plan(
+                original,
+                context,
+                lambda i, a, c: execute_intent(i, a, c),
+                state_callback=set_vision_state,
+            )
+            reply_str = str(plan_res.get("summary") or "Task completed.")
+            context.add_turn(original, reply_str, "task_plan")
+            save_conversation(original, reply_str)
+            db_append_turn("assistant", reply_str, input_method=input_method, intent="task_plan")
+            set_vision_state("response_ready", text=original, result=reply_str, request_id=request_id, hud_status="RESPONSE READY")
+            speak(reply_str)
+            return
+
         # Fast Deterministic & Contextual Pattern Matching
         intent, args = match_deterministic_intent(original, context)
 
         # Default fallback to conversational AI (Chatbot Mode)
         if intent is None or intent == "chat":
             intent, args = "chat", {}
+
+        allowed, perm_msg, req_conf = check_permission(intent, args, raw_text=original)
+        if not allowed:
+            set_vision_state("error", text=original, result=perm_msg, request_id=request_id, hud_status="BLOCKED")
+            speak(perm_msg)
+            return
+
+        if intent != "chat":
+            log_audit_event(intent, actor=input_method, target=original, status="allowed", requires_confirmation=req_conf)
 
         print(f"[Routed Intent] {intent} -> {args}")
 
@@ -2281,8 +2563,10 @@ def submit_voice_command(text: str, timeout: float = 30.0) -> str:
     cleaned = (text or "").strip()
     if not cleaned:
         return ""
+    norm = re.sub(r"\s+", " ", re.sub(r"[^\w\s]", "", cleaned.lower())).strip()
     now = time.time()
-    if cleaned.lower() == _last_voice_text.lower() and (now - _last_voice_ts) < 1.2:
+    last_norm = re.sub(r"\s+", " ", re.sub(r"[^\w\s]", "", _last_voice_text.lower())).strip()
+    if norm and norm == last_norm and (now - _last_voice_ts) < 1.8:
         return ""
     _last_voice_text = cleaned
     _last_voice_ts = now
@@ -2314,9 +2598,14 @@ def _handle_hud_control_action(qtext: str):
         threading.Thread(target=shutdown_app, daemon=True).start()
         return True
     if qtext == "__STOP__":
-        print("[HUD Button] Stop clicked -> Triggering immediate barge-in stop")
+        print("[HUD Button] Stop clicked -> Triggering immediate emergency barge-in stop")
         try:
             tts_manager.trigger_barge_in()
+        except Exception:
+            pass
+        try:
+            get_task_planner().cancel_active()
+            context.clear_confirmation()
         except Exception:
             pass
         set_vision_state("interrupted", mic_state="INTERRUPTED", preserve_result=True)
@@ -2482,15 +2771,20 @@ def start_vision():
     # Start non-blocking keyboard listener thread
     threading.Thread(target=keyboard_activation_listener, daemon=True).start()
 
-    # Immediately show holographic interface HUD on startup
-    open_interface()
+    # Immediately show holographic interface HUD on startup unless --background/--standby is passed
+    bg_mode = "--background" in sys.argv or "--standby" in sys.argv
+    if not bg_mode:
+        open_interface()
 
-    first_boot = True
+    first_boot = not bg_mode
     print("\n" + "=" * 60)
     print(">> VISION AI ACTIVE // READY FOR VOICE & TEXT INPUT <<")
     print("   (Say 'Vision', double-clap, or press ENTER/SPACE to activate voice)")
     print("   (Type directly in holographic HUD input bar anytime)")
     print("=" * 60 + "\n")
+
+    if bg_mode:
+        set_vision_state("monitoring", "VISION STANDBY // DOUBLE-CLAP OR SAY VISION", "", mic_state="CLAP DETECTION ACTIVE")
 
     while True:
         try:
@@ -2544,9 +2838,14 @@ def main():
         return
 
     try:
-        # 2. Immediately launch holographic interface (1-2 second launch speed!)
-        open_interface()
-        set_vision_state("standby", "VISION ONLINE // STANDBY", "")
+        # 2. Launch holographic interface unless --background / --standby is supplied
+        bg_mode = "--background" in sys.argv or "--standby" in sys.argv
+        if not bg_mode:
+            open_interface()
+            set_vision_state("standby", "VISION ONLINE // STANDBY", "")
+        else:
+            logger.info("Starting in background standby mode (HUD suppressed until activation).")
+            set_vision_state("monitoring", "VISION STANDBY // DOUBLE-CLAP OR SAY VISION", "", mic_state="CLAP DETECTION ACTIVE")
 
         # 3. Start background voice reminders scheduler
         start_reminder_scheduler(notify_callback=speak)

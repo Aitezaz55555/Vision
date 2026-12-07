@@ -925,6 +925,8 @@ _QUERY_SEQ = 0
 _INPUT_STATE = {
     "active": False,
     "text": "",
+    "cursor_pos": 0,
+    "sel_anchor": None,     # Optional[int] selection anchor
     "select_all": False,
     "clip_feedback": ("", 0.0),
     "cursor_visible": True,
@@ -934,6 +936,8 @@ _INPUT_STATE = {
     "stop_hover": False,
     "talk_hover": False,
     "bar_rect": None,       # (x, y, w, h)
+    "slot_rect": None,      # (x1, y1, x2, y2)
+    "line_layout": [],      # list of (line_start_idx, disp_start_idx, disp_str, y_base, text_x, fs)
     "send_rect": None,      # (x, y, w, h)
     "clear_rect": None,     # (x, y, w, h)
     "stop_rect": None,      # (x, y, w, h)
@@ -942,6 +946,89 @@ _INPUT_STATE = {
     "last_recorded_reply": "",
     "last_recorded_req_id": "",
 }
+
+
+def _clamp_cursor(pos: int) -> int:
+    return max(0, min(pos, len(_INPUT_STATE["text"])))
+
+
+def _get_selection_range():
+    """Return (start, end) tuple if text is selected, else None."""
+    if _INPUT_STATE.get("select_all") and _INPUT_STATE["text"]:
+        return (0, len(_INPUT_STATE["text"]))
+    anchor = _INPUT_STATE.get("sel_anchor")
+    cur = _clamp_cursor(_INPUT_STATE.get("cursor_pos", 0))
+    if anchor is not None and anchor != cur:
+        a = _clamp_cursor(anchor)
+        return (min(a, cur), max(a, cur))
+    return None
+
+
+def _clear_selection():
+    _INPUT_STATE["sel_anchor"] = None
+    _INPUT_STATE["select_all"] = False
+
+
+def _delete_selection() -> bool:
+    sel = _get_selection_range()
+    if not sel:
+        return False
+    s, e = sel
+    txt = _INPUT_STATE["text"]
+    _INPUT_STATE["text"] = txt[:s] + txt[e:]
+    _INPUT_STATE["cursor_pos"] = s
+    _clear_selection()
+    return True
+
+
+def _insert_text_at_cursor(s: str):
+    if not s:
+        return
+    _delete_selection()
+    txt = _INPUT_STATE["text"]
+    pos = _clamp_cursor(_INPUT_STATE.get("cursor_pos", len(txt)))
+    _INPUT_STATE["text"] = txt[:pos] + s + txt[pos:]
+    _INPUT_STATE["cursor_pos"] = pos + len(s)
+    _INPUT_STATE["cursor_visible"] = True
+    _INPUT_STATE["last_blink"] = time.time()
+
+
+def _set_cursor(pos: int, extend_selection: bool = False):
+    cur = _clamp_cursor(_INPUT_STATE.get("cursor_pos", 0))
+    if extend_selection:
+        if _INPUT_STATE.get("sel_anchor") is None:
+            _INPUT_STATE["sel_anchor"] = cur
+        _INPUT_STATE["select_all"] = False
+    else:
+        _clear_selection()
+    _INPUT_STATE["cursor_pos"] = _clamp_cursor(pos)
+    _INPUT_STATE["cursor_visible"] = True
+    _INPUT_STATE["last_blink"] = time.time()
+
+
+def _hit_test_cursor(click_x: int, click_y: int) -> int:
+    """Map a mouse click (click_x, click_y) inside the input slot to a character index."""
+    layout = _INPUT_STATE.get("line_layout") or []
+    txt = _INPUT_STATE["text"]
+    if not layout or not txt:
+        return len(txt)
+
+    # Pick closest line vertically
+    best_line = min(layout, key=lambda item: abs(click_y - item[3]))
+    _, disp_start_idx, disp_str, _, text_x, fs = best_line
+    rel_x = click_x - text_x
+    if rel_x <= 0:
+        return disp_start_idx
+
+    best_i = len(disp_str)
+    best_dist = 10**9
+    for i in range(len(disp_str) + 1):
+        w = cv2.getTextSize(disp_str[:i], cv2.FONT_HERSHEY_SIMPLEX, fs, 1)[0][0] if i > 0 else 0
+        d = abs(rel_x - w)
+        if d < best_dist:
+            best_dist = d
+            best_i = i
+    return _clamp_cursor(disp_start_idx + best_i)
 
 
 def _clipboard_get() -> str:
@@ -1002,7 +1089,7 @@ def _clipboard_set(text: str) -> bool:
 
 
 def _paste_into_input() -> bool:
-    """Paste clipboard text into the HUD input bar cleanly."""
+    """Paste clipboard text into the HUD input bar cleanly at the cursor."""
     clip = _clipboard_get()
     if not clip:
         return False
@@ -1010,13 +1097,90 @@ def _paste_into_input() -> bool:
     cleaned = "".join(ch for ch in cleaned if ch == "\n" or (32 <= ord(ch) <= 126))
     if not cleaned:
         return False
-    if _INPUT_STATE.get("select_all"):
-        _INPUT_STATE["text"] = cleaned
-        _INPUT_STATE["select_all"] = False
-    else:
-        _INPUT_STATE["text"] += cleaned
+    _insert_text_at_cursor(cleaned)
     _INPUT_STATE["clip_feedback"] = ("PASTED", time.time())
     return True
+
+
+def _handle_input_key(key_ex: int, is_shift: bool = False) -> str:
+    """
+    Process a key press from cv2.waitKeyEx while the HUD input bar is active.
+    Supports Left/Right/Home/End arrows, Shift+Arrow selection, Delete, Backspace,
+    Ctrl+A/C/X/V, Enter/Shift+Enter, Esc, and printable ASCII.
+    Returns 'exit' if Esc was pressed, else ''.
+    """
+    if key_ex < 0:
+        return ""
+    k = key_ex & 0xFF
+    txt = _INPUT_STATE["text"]
+    cur = _clamp_cursor(_INPUT_STATE.get("cursor_pos", len(txt)))
+
+    # Extended Windows OpenCV waitKeyEx navigation keys
+    if key_ex in (2424832, 0x250000, 65361):  # Left arrow
+        _set_cursor(cur - 1, extend_selection=is_shift)
+        return ""
+    if key_ex in (2555904, 0x270000, 65363):  # Right arrow
+        _set_cursor(cur + 1, extend_selection=is_shift)
+        return ""
+    if key_ex in (2359296, 0x240000, 65360):  # Home
+        _set_cursor(0, extend_selection=is_shift)
+        return ""
+    if key_ex in (2293760, 0x230000, 65367):  # End
+        _set_cursor(len(txt), extend_selection=is_shift)
+        return ""
+    if key_ex in (3014656, 0x2E0000, 65535):  # Delete key
+        if not _delete_selection() and cur < len(txt):
+            _INPUT_STATE["text"] = txt[:cur] + txt[cur + 1:]
+        return ""
+
+    if k == 1:  # Ctrl+A -> Select all
+        if txt:
+            _INPUT_STATE["sel_anchor"] = 0
+            _INPUT_STATE["cursor_pos"] = len(txt)
+            _INPUT_STATE["select_all"] = True
+    elif k == 3:  # Ctrl+C -> Copy selected text (or full input / latest VISION reply)
+        sel = _get_selection_range()
+        if sel:
+            src_txt = txt[sel[0]:sel[1]]
+        else:
+            src_txt = txt
+        if not src_txt:
+            for role, msg_txt, _ in reversed(_INPUT_STATE["chat_history"]):
+                if role == "VISION" and msg_txt:
+                    src_txt = msg_txt
+                    break
+        if src_txt and _clipboard_set(src_txt):
+            _INPUT_STATE["clip_feedback"] = ("COPIED", time.time())
+    elif k == 24:  # Ctrl+X -> Cut selected text (or full input)
+        sel = _get_selection_range()
+        cut_txt = txt[sel[0]:sel[1]] if sel else txt
+        if cut_txt and _clipboard_set(cut_txt):
+            if sel:
+                _delete_selection()
+            else:
+                _INPUT_STATE["text"] = ""
+                _INPUT_STATE["cursor_pos"] = 0
+                _clear_selection()
+            _INPUT_STATE["clip_feedback"] = ("CUT", time.time())
+    elif k == 22:  # Ctrl+V -> Paste
+        _paste_into_input()
+    elif k == 13:  # Enter
+        if is_shift:
+            _insert_text_at_cursor("\n")
+        else:
+            submit_text_input(_INPUT_STATE["text"])
+            _clear_selection()
+            _INPUT_STATE["cursor_pos"] = 0
+    elif k == 8:  # Backspace
+        if not _delete_selection() and cur > 0:
+            _INPUT_STATE["text"] = txt[:cur - 1] + txt[cur:]
+            _INPUT_STATE["cursor_pos"] = cur - 1
+    elif k == 27:  # Esc
+        dispatch_hud_action("__EXIT_VISION__")
+        return "exit"
+    elif 32 <= k <= 126:
+        _insert_text_at_cursor(chr(k))
+    return ""
 
 
 def _atomic_write_json(path: str, payload: dict):
@@ -1068,6 +1232,8 @@ def submit_text_input(query_text: str):
         if len(_INPUT_STATE["chat_history"]) > 6:
             _INPUT_STATE["chat_history"].pop(0)
         _INPUT_STATE["text"] = ""
+        _INPUT_STATE["cursor_pos"] = 0
+        _clear_selection()
     except Exception as e:
         print("[Interface] Query dispatch error:", e)
         _INPUT_STATE["chat_history"].append(("ERROR", f"Failed to send query: {e}", time.time()))
@@ -1215,23 +1381,27 @@ def draw_holographic_input_bar(img, W, H, K, now):
     _INPUT_STATE["stop_rect"] = (stop_x, btn_y, btn_w, btn_h)
     _INPUT_STATE["talk_rect"] = (talk_x, btn_y, btn_w, btn_h)
 
-    # 1. Subtle Outer Glow Halo (breathing neon bloom)
+    # 1. Subtle Outer Glow Halo & Console Body (ROI-scoped to avoid full-frame copy overhead)
     pulse = 0.55 + 0.45 * math.sin(now * 3.4)
     glow_expand = int(5 * K)
     glow_col = col(C_BRIGHT, 0.20 * pulse) if _INPUT_STATE["active"] else col(C_MID, 0.09 * pulse)
-    overlay = img.copy()
-    draw_rounded_rect(overlay, x0 - glow_expand, y0 - glow_expand,
-                      x0 + bar_w + glow_expand, y0 + bar_h + glow_expand, glow_col, r_panel + glow_expand, -1)
+    rx1, ry1 = max(0, x0 - glow_expand), max(0, y0 - glow_expand)
+    rx2, ry2 = min(W, x0 + bar_w + glow_expand), min(H, y0 + bar_h + glow_expand)
+    roi = img[ry1:ry2, rx1:rx2]
+    overlay = roi.copy()
+    draw_rounded_rect(overlay, x0 - rx1 - glow_expand, y0 - ry1 - glow_expand,
+                      x0 - rx1 + bar_w + glow_expand, y0 - ry1 + bar_h + glow_expand, glow_col, r_panel + glow_expand, -1)
 
     # 2. Elevated Glassmorphic Deep Obsidian Console Body
     body_col = (18, 24, 38) if _INPUT_STATE["active"] else (12, 16, 26)
-    draw_rounded_rect(overlay, x0, y0, x0 + bar_w, y0 + bar_h, body_col, r_panel, -1)
+    draw_rounded_rect(overlay, x0 - rx1, y0 - ry1, x0 - rx1 + bar_w, y0 - ry1 + bar_h, body_col, r_panel, -1)
 
     # 3. Top Cyber Light Rail
     top_rail_col = col(C_BRIGHT, 0.65 if _INPUT_STATE["active"] else 0.35)
-    cv2.line(overlay, (x0 + r_panel + int(6 * K), y0 + 1), (x0 + bar_w - r_panel - int(6 * K), y0 + 1), top_rail_col, 1)
+    cv2.line(overlay, (x0 - rx1 + r_panel + int(6 * K), y0 - ry1 + 1),
+             (x0 - rx1 + bar_w - r_panel - int(6 * K), y0 - ry1 + 1), top_rail_col, 1)
 
-    cv2.addWeighted(overlay, 0.82, img, 0.18, 0, img)
+    cv2.addWeighted(overlay, 0.82, roi, 0.18, 0, roi)
 
     # 4. Precision Rounded Tech Borders
     border_main = col(C_BRIGHT, 0.95 if _INPUT_STATE["active"] else 0.70)
@@ -1372,11 +1542,13 @@ def draw_holographic_input_bar(img, W, H, K, now):
     slot_x2 = talk_x - int(10 * K)
     slot_y2 = y0 + bar_h - int(7 * K)
     slot_r = int(6 * K)
+    _INPUT_STATE["slot_rect"] = (slot_x1, slot_y1, slot_x2, slot_y2)
 
-    slot_overlay = img.copy()
-    slot_bg = (10, 14, 22) if not _INPUT_STATE["active"] else ((28, 42, 68) if _INPUT_STATE.get("select_all") else (14, 18, 30))
-    draw_rounded_rect(slot_overlay, slot_x1, slot_y1, slot_x2, slot_y2, slot_bg, slot_r, -1)
-    cv2.addWeighted(slot_overlay, 0.85, img, 0.15, 0, img)
+    slot_roi = img[slot_y1:slot_y2, slot_x1:slot_x2]
+    slot_overlay = slot_roi.copy()
+    slot_bg = (10, 14, 22) if not _INPUT_STATE["active"] else (14, 18, 30)
+    draw_rounded_rect(slot_overlay, 0, 0, slot_x2 - slot_x1, slot_y2 - slot_y1, slot_bg, slot_r, -1)
+    cv2.addWeighted(slot_overlay, 0.85, slot_roi, 0.15, 0, slot_roi)
 
     slot_border = col(C_BRIGHT, 0.80) if _INPUT_STATE["active"] else col(C_MID, 0.40)
     draw_rounded_rect(img, slot_x1, slot_y1, slot_x2, slot_y2, slot_border, slot_r, 1)
@@ -1392,33 +1564,73 @@ def draw_holographic_input_bar(img, W, H, K, now):
     text_x = slot_x1 + int(10 * K) + pw
     max_text_w = slot_x2 - text_x - int(10 * K)
 
-    # 8. User Input String (with Multiline & wrapping support)
+    # 8. User Input String (with cursor positioning, selection highlight, and multiline support)
     raw_text = _INPUT_STATE["text"]
+    cur_pos = _clamp_cursor(_INPUT_STATE.get("cursor_pos", len(raw_text)))
+    sel_range = _get_selection_range()
+    _INPUT_STATE["line_layout"] = []
+
     if raw_text:
         lines = raw_text.split("\n")
-        display_lines = lines[-2:] if is_multiline else lines[-1:]
+        # Compute character offsets for each line
+        line_spans = []
+        offset = 0
+        for ln in lines:
+            line_spans.append((offset, offset + len(ln), ln))
+            offset += len(ln) + 1
 
-        for idx, line_str in enumerate(display_lines):
+        # Pick visible slice of lines containing cursor_pos
+        cur_line_idx = 0
+        for li, (ls, le, _) in enumerate(line_spans):
+            if ls <= cur_pos <= le:
+                cur_line_idx = li
+                break
+
+        max_vis = 2 if is_multiline else 1
+        start_li = max(0, min(cur_line_idx - max_vis + 1, len(line_spans) - max_vis))
+        visible_spans = line_spans[start_li:start_li + max_vis]
+
+        if _INPUT_STATE["active"] and now - _INPUT_STATE["last_blink"] > 0.42:
+            _INPUT_STATE["cursor_visible"] = not _INPUT_STATE["cursor_visible"]
+            _INPUT_STATE["last_blink"] = now
+
+        for idx, (ls, le, line_str) in enumerate(visible_spans):
             curr_y = first_line_y + idx * line_h
-            disp = line_str
-            lw, _ = cv2.getTextSize(disp, cv2.FONT_HERSHEY_SIMPLEX, fs, 1)[0]
-            while lw > max_text_w and len(disp) > 1:
-                disp = disp[1:]
-                lw, _ = cv2.getTextSize(disp, cv2.FONT_HERSHEY_SIMPLEX, fs, 1)[0]
+            disp_start = 0
+            disp_end = len(line_str)
+
+            # Keep cursor inside visible horizontal window
+            if ls <= cur_pos <= le:
+                rel_cur = cur_pos - ls
+                while rel_cur > disp_start and cv2.getTextSize(line_str[disp_start:rel_cur], cv2.FONT_HERSHEY_SIMPLEX, fs, 1)[0][0] > max_text_w:
+                    disp_start += 1
+            disp = line_str[disp_start:disp_end]
+            while len(disp) > 1 and cv2.getTextSize(disp, cv2.FONT_HERSHEY_SIMPLEX, fs, 1)[0][0] > max_text_w:
+                disp_end -= 1
+                disp = line_str[disp_start:disp_end]
+
+            _INPUT_STATE["line_layout"].append((ls, ls + disp_start, disp, curr_y, text_x, fs))
+
+            # Draw selection highlight if overlapping this visible line
+            if sel_range is not None:
+                s0 = max(sel_range[0], ls + disp_start)
+                s1 = min(sel_range[1], ls + disp_start + len(disp))
+                if s1 > s0:
+                    pre_w = cv2.getTextSize(disp[:s0 - (ls + disp_start)], cv2.FONT_HERSHEY_SIMPLEX, fs, 1)[0][0] if s0 > (ls + disp_start) else 0
+                    sel_w = cv2.getTextSize(disp[s0 - (ls + disp_start):s1 - (ls + disp_start)], cv2.FONT_HERSHEY_SIMPLEX, fs, 1)[0][0]
+                    cv2.rectangle(img, (text_x + pre_w, curr_y - int(14 * K)), (text_x + pre_w + sel_w, curr_y + int(4 * K)), (65, 95, 145), -1)
 
             cv2.putText(img, disp, (text_x, curr_y),
                         cv2.FONT_HERSHEY_SIMPLEX, fs, col(C_WHITE, 1.0), 1, cv2.LINE_AA)
 
-            # High-tech Blinking Neon Cursor on active line
-            if _INPUT_STATE["active"] and idx == len(display_lines) - 1:
-                if now - _INPUT_STATE["last_blink"] > 0.42:
-                    _INPUT_STATE["cursor_visible"] = not _INPUT_STATE["cursor_visible"]
-                    _INPUT_STATE["last_blink"] = now
-                if _INPUT_STATE["cursor_visible"]:
-                    cur_x = text_x + lw + 3
-                    cv2.line(img, (cur_x, curr_y - int(14 * K)), (cur_x, curr_y + int(4 * K)),
-                             col(C_BRIGHT, 1.0), 2, cv2.LINE_AA)
-                    cv2.circle(img, (cur_x, curr_y - int(14 * K)), 1, col(C_WHITE, 1.0), -1)
+            # Blinking Neon Cursor at actual cursor_pos
+            if _INPUT_STATE["active"] and ls <= cur_pos <= le and _INPUT_STATE["cursor_visible"]:
+                rel = max(0, min(cur_pos - (ls + disp_start), len(disp)))
+                cw = cv2.getTextSize(disp[:rel], cv2.FONT_HERSHEY_SIMPLEX, fs, 1)[0][0] if rel > 0 else 0
+                cur_x = text_x + cw + 1
+                cv2.line(img, (cur_x, curr_y - int(14 * K)), (cur_x, curr_y + int(4 * K)),
+                         col(C_BRIGHT, 1.0), 2, cv2.LINE_AA)
+                cv2.circle(img, (cur_x, curr_y - int(14 * K)), 1, col(C_WHITE, 1.0), -1)
     else:
         placeholder = "Ask VISION anything or type a command..."
         if _INPUT_STATE["active"]:
@@ -1426,8 +1638,12 @@ def draw_holographic_input_bar(img, W, H, K, now):
         cv2.putText(img, placeholder, (text_x, first_line_y),
                     cv2.FONT_HERSHEY_SIMPLEX, fs * 0.88, col(C_MID, 0.70), 1, cv2.LINE_AA)
         if _INPUT_STATE["active"]:
-            cv2.line(img, (text_x, first_line_y - int(14 * K)), (text_x, first_line_y + int(4 * K)),
-                     col(C_BRIGHT, 1.0), 2, cv2.LINE_AA)
+            if now - _INPUT_STATE["last_blink"] > 0.42:
+                _INPUT_STATE["cursor_visible"] = not _INPUT_STATE["cursor_visible"]
+                _INPUT_STATE["last_blink"] = now
+            if _INPUT_STATE["cursor_visible"]:
+                cv2.line(img, (text_x, first_line_y - int(14 * K)), (text_x, first_line_y + int(4 * K)),
+                         col(C_BRIGHT, 1.0), 2, cv2.LINE_AA)
 
     # 9. Tactile Action Buttons with Rounded Corners & Glow
     btn_fs = 0.38 * K
@@ -1545,7 +1761,8 @@ def on_mouse(ev, x, y, flags, _):
                 return
             elif _INPUT_STATE["clear_hover"]:
                 _INPUT_STATE["text"] = ""
-                _INPUT_STATE["select_all"] = False
+                _INPUT_STATE["cursor_pos"] = 0
+                _clear_selection()
                 return
             elif _INPUT_STATE["stop_hover"]:
                 try:
@@ -1561,6 +1778,7 @@ def on_mouse(ev, x, y, flags, _):
                 return
             elif bx <= x <= bx + bw and by <= y <= by + bh:
                 _INPUT_STATE["active"] = True
+                _set_cursor(_hit_test_cursor(x, y))
                 return
             else:
                 _INPUT_STATE["active"] = False
@@ -1763,7 +1981,8 @@ def main():
 
         cv2.imshow(WIN, img)
 
-        k = cv2.waitKey(1) & 0xFF
+        key_ex = cv2.waitKeyEx(1)
+        k = (key_ex & 0xFF) if key_ex >= 0 else 255
         try:
             if cv2.getWindowProperty(WIN, cv2.WND_PROP_VISIBLE) < 1:
                 dispatch_hud_action("__EXIT_VISION__")
@@ -1774,56 +1993,15 @@ def main():
         sync_render_size()
 
         if _INPUT_STATE["active"]:
-            if k == 1:  # Ctrl+A -> Select all
-                _INPUT_STATE["select_all"] = bool(_INPUT_STATE["text"])
-            elif k == 3:  # Ctrl+C -> Copy input text (or latest VISION reply if input empty)
-                src_txt = _INPUT_STATE["text"]
-                if not src_txt:
-                    for role, msg_txt, _ in reversed(_INPUT_STATE["chat_history"]):
-                        if role == "VISION" and msg_txt:
-                            src_txt = msg_txt
-                            break
-                if src_txt and _clipboard_set(src_txt):
-                    _INPUT_STATE["clip_feedback"] = ("COPIED", time.time())
-            elif k == 24:  # Ctrl+X -> Cut input text
-                if _INPUT_STATE["text"] and _clipboard_set(_INPUT_STATE["text"]):
-                    _INPUT_STATE["text"] = ""
-                    _INPUT_STATE["select_all"] = False
-                    _INPUT_STATE["clip_feedback"] = ("CUT", time.time())
-            elif k == 22:  # Ctrl+V -> Paste from clipboard
-                _paste_into_input()
-            elif k == 13:  # Enter
-                is_shift = False
-                if sys.platform == "win32":
-                    try:
-                        import ctypes
-                        is_shift = bool(ctypes.windll.user32.GetKeyState(0x10) & 0x8000)
-                    except Exception:
-                        pass
-                if is_shift:
-                    if _INPUT_STATE.get("select_all"):
-                        _INPUT_STATE["text"] = "\n"
-                        _INPUT_STATE["select_all"] = False
-                    else:
-                        _INPUT_STATE["text"] += "\n"
-                else:
-                    submit_text_input(_INPUT_STATE["text"])
-                    _INPUT_STATE["select_all"] = False
-            elif k == 8:   # Backspace -> Delete character (or all if Ctrl+A selected)
-                if _INPUT_STATE.get("select_all"):
-                    _INPUT_STATE["text"] = ""
-                    _INPUT_STATE["select_all"] = False
-                else:
-                    _INPUT_STATE["text"] = _INPUT_STATE["text"][:-1]
-            elif k == 27:  # Esc -> Close VISION cleanly
-                dispatch_hud_action("__EXIT_VISION__")
+            is_shift = False
+            if sys.platform == "win32":
+                try:
+                    import ctypes
+                    is_shift = bool(ctypes.windll.user32.GetKeyState(0x10) & 0x8000)
+                except Exception:
+                    pass
+            if _handle_input_key(key_ex, is_shift=is_shift) == "exit":
                 break
-            elif 32 <= k <= 126:  # Printable ASCII characters
-                if _INPUT_STATE.get("select_all"):
-                    _INPUT_STATE["text"] = chr(k)
-                    _INPUT_STATE["select_all"] = False
-                else:
-                    _INPUT_STATE["text"] += chr(k)
         else:
             if k == ord("/"):
                 _INPUT_STATE["active"] = True

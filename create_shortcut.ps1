@@ -130,7 +130,7 @@ try {
     Write-Host "[OK] Desktop shortcut created successfully!" -ForegroundColor Green
     Write-Host "     Name:     VISION AI.lnk" -ForegroundColor White
     Write-Host "     Location: $shortcutPath" -ForegroundColor White
-    Write-Host "     Target:   $targetBatch" -ForegroundColor White
+    Write-Host "     Target:   $($shortcut.TargetPath) $($shortcut.Arguments)" -ForegroundColor White
     Write-Host "     WorkDir:  $scriptDir" -ForegroundColor White
     Write-Host ""
     Write-Host "You can now double-click 'VISION AI' on your Desktop to start VISION!" -ForegroundColor Cyan
