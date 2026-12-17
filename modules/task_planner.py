@@ -13,6 +13,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from modules.action_result import ActionStatus, normalize_action_result
 from modules.context import ConversationContext
 from modules.router import match_deterministic_intent
 from modules.security import check_permission, log_audit_event
@@ -72,11 +73,9 @@ _SUCCESS_TEXT_RE = re.compile(
 
 def classify_executor_outcome(raw_result: Any) -> Tuple[str, str]:
     """
-    Explicitly validate a step executor's return value.
-    Prefers structured dicts {'ok': bool, 'status': ..., 'message': ...}.
+    Explicitly validate a step executor's return value using the shared ActionResult contract.
     Returns (status, message) where status is:
       'completed' | 'failed' | 'uncertain' | 'cancelled' | 'timeout'
-    Ambiguous strings that match neither known success nor failure become 'uncertain'.
     """
     if isinstance(raw_result, dict):
         msg = str(raw_result.get("message") or raw_result.get("result") or "").strip()
@@ -85,26 +84,13 @@ def classify_executor_outcome(raw_result: Any) -> Tuple[str, str]:
             return "cancelled", msg or "Cancelled."
         if st == "timeout":
             return "timeout", msg or "Timed out."
-        if st == "uncertain":
-            return "uncertain", msg or "Step outcome is uncertain."
-        if raw_result.get("ok") is False or st in ("failed", "error", "blocked"):
-            return "failed", msg or "Step failed."
-        if raw_result.get("ok") is True and st in ("", "ok", "completed"):
-            return "completed", msg
-        if st == "completed":
-            return "completed", msg
-        return "uncertain", msg or "Executor returned ambiguous structured outcome."
 
-    msg = str(raw_result or "").strip()
-    if not msg:
-        return "uncertain", "Step produced no confirmation output."
-    if _UNCERTAIN_TEXT_RE.search(msg):
-        return "uncertain", msg
-    if _FAILURE_TEXT_RE.search(msg):
-        return "failed", msg
-    if _SUCCESS_TEXT_RE.search(msg):
-        return "completed", msg
-    return "uncertain", f"Ambiguous outcome: {msg}"
+    norm = normalize_action_result("task_step", raw_result)
+    if norm.status == ActionStatus.COMPLETED:
+        return "completed", norm.message
+    if norm.status == ActionStatus.FAILED:
+        return "failed", norm.message
+    return "uncertain", norm.message
 
 
 def split_multistep_clauses(command: str) -> List[str]:

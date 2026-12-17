@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 .venv/
+.venv.incompatible-*/
 venv/
 .DS_Store
 hand_landmarker.task
@@ -20,4 +21,13 @@ data/user_query.json
 data/backups/
 data/oauth/
 data/voice_profile.json
+data/memory.json
+data/vision_state.json
+data/vision_state.txt
+data/reminders.json
+data/app_cache.json
+data/requests/*
+!data/requests/.gitkeep
+data/responses/*
+!data/responses/.gitkeep
 scratch/

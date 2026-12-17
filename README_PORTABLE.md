@@ -28,7 +28,7 @@ VISION 1.2 is a local AI voice assistant and holographic visualizer designed ori
 * **Zero Hardcoded Drive Letters:** Never assumes drive `E:`, `F:`, or `C:`. Resolves its path dynamically at runtime (`%~dp0` and `$PSScriptRoot`).
 * **Self-Contained Data Storage:** Conversation histories, personal memory (`memory.json`), screenshots, camera snapshots, and logs are strictly saved inside the project directory under `data/`.
 * **Portable AI Model Support:** Supports redirecting Ollama's model storage to `OllamaModels\` on your USB drive so you never need to redownload LLMs across different computers.
-* **Double-Click Desktop Shortcut:** Generates a desktop shortcut (`VISION AI.lnk`) pointing back to the portable batch script without opening Antigravity, VS Code, or the terminal manually.
+* **Double-Click Desktop Shortcut:** Generates a desktop shortcut (`VISION AI.lnk`) that bootstraps the local Python environment and starts Vision without manually opening a launcher batch file.
 
 ---
 
@@ -43,7 +43,7 @@ VISION 1.2 is a local AI voice assistant and holographic visualizer designed ori
 1. Insert your USB drive into your Windows computer.
 2. Copy the entire `Vision` folder to the root of your USB drive (e.g., `E:\Vision`).
 3. Ensure the drive is writable (not locked with a hardware read-only switch).
-4. Run `setup_windows.bat` once on the machine (or allow `run_vision_portable.bat` to auto-configure the virtual environment).
+4. Install Python 3.10–3.13 and Ollama on the machine. The Vision icon launcher creates `.venv` and installs Python dependencies automatically on first launch.
 
 ---
 
@@ -52,18 +52,14 @@ VISION 1.2 is a local AI voice assistant and holographic visualizer designed ori
 ### Method A: One-Click Desktop Shortcut (Recommended)
 1. Plug your USB drive into your Windows laptop.
 2. In File Explorer, open your USB drive's `Vision` folder.
-3. Double-click `create_desktop_shortcut.bat` (or run `create_shortcut.ps1`).
+3. Run `create_shortcut.ps1` once from PowerShell (ExecutionPolicy Bypass may be needed).
 4. A shortcut named **VISION AI** will appear on your Windows Desktop.
 5. Simply **double-click "VISION AI" on your desktop** to start VISION!
 
 ### Method B: Direct USB Launcher
 1. Open your USB drive in Windows File Explorer.
-2. Double-click `run_vision_portable.bat`.
-3. The launcher automatically:
-   - Validates write permissions and free disk space.
-   - Activates or configures the compatible virtual environment.
-   - Detects or starts the local Ollama LLM server.
-   - Launches the voice assistant and the 3D holographic interface.
+2. Double-click `run_vision.ps1` from PowerShell if you need to start it without creating a desktop shortcut.
+3. The launcher creates or updates the local virtual environment and installs dependencies as needed, then launches Vision. Keep the first-launch setup window open until it completes.
 
 ---
 
@@ -104,7 +100,7 @@ Python virtual environments (`.venv`) store references to the host machine's Pyt
   ```bat
   "%VENV_DIR%\Scripts\python.exe" -c "import sys; sys.exit(0)"
   ```
-* If incompatible, `run_vision_portable.bat` automatically runs `setup_windows.bat` to re-link `.venv` for Machine B without deleting your conversation data or models.
+* If `.venv` is incompatible, `run_vision.ps1` preserves the old environment with an `.incompatible-<timestamp>` suffix and creates one for the current PC. Personal data and Ollama models remain in place.
 
 ---
 
@@ -147,10 +143,11 @@ VISION is engineered to provide essential voice assistant capabilities even when
 ```
 <USB-Drive>:\Vision\
 │
-├── run_vision_portable.bat     # Portable USB Launcher (Dynamic Paths)
-├── run_vision.bat              # Standard Windows Launcher
+├── run_vision.ps1              # Self-bootstrapping icon launcher
+├── run_vision_portable.bat     # Legacy portable terminal launcher
+├── run_vision.bat              # Legacy standard terminal launcher
 ├── setup_windows.bat           # Automated Environment Setup & Dependency Installer
-├── create_shortcut.ps1         # Dynamic Desktop Shortcut Creator
+├── create_shortcut.ps1         # Creates the VISION AI desktop icon
 ├── create_desktop_shortcut.bat # Double-click wrapper for shortcut creation
 │
 ├── vision.py                   # Core Voice Assistant & Coordinator

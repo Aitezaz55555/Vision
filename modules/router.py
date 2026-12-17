@@ -255,10 +255,24 @@ def match_deterministic_intent(user_text: str, context: ConversationContext) -> 
     if list_files_match:
         return "list_files", {"folder": list_files_match.group(1)}
 
-    # Find Files / Notes (e.g. 'find my DBMS notes', 'find python notes', 'find report.pdf')
-    m_file = re.search(r"\b(?:find|search for|look for|locate|open)\s+(?:my\s+)?([a-z0-9 _\-]+?\s+(?:notes?|files?|docs?|documents?|pdfs?|sheets?|assignments?|code))\b", cmd, re.I)
-    if m_file:
-        return "find_files", {"query": m_file.group(1).strip()}
+    # Find Files / Notes (e.g. 'find my DBMS notes', 'find VS Code files', 'find python code')
+    m_file_doc = re.search(
+        r"\b(?:find|search for|look for|locate|open)\s+(?:my\s+)?([a-z0-9 _\-]+?\s+(?:notes?|files?|docs?|documents?|pdfs?|sheets?|assignments?))\b",
+        cmd,
+        re.I,
+    )
+    if m_file_doc:
+        return "find_files", {"query": m_file_doc.group(1).strip()}
+
+    m_file_code = re.search(
+        r"\b(?:find|search for|look for|locate)\s+(?:my\s+)?([a-z0-9 _\-]+?\s+code)\b",
+        cmd,
+        re.I,
+    )
+    if m_file_code:
+        q_cand = m_file_code.group(1).strip()
+        if q_cand.lower() not in ("vs code", "vscode", "visual studio code", "code"):
+            return "find_files", {"query": q_cand}
 
     m_ext = re.search(r"\b(?:find|search for|locate|open)\s+(?:my\s+)?([a-z0-9 _\-\.]+\.(?:pdf|txt|docx|doc|xlsx|csv|py|json|md))\b", cmd, re.I)
     if m_ext:
@@ -490,16 +504,39 @@ def match_deterministic_intent(user_text: str, context: ConversationContext) -> 
             if norm in APP_ALIASES or norm in BUILTIN_COMMANDS:
                 return "close_app", {"app": norm}
 
-    # Open specific website
-    site_match = re.search(r"\b(?:open|launch|kholo)\s+(youtube|chatgpt|google|github|reddit|wikipedia|twitter|gmail|netflix|amazon)\b", cmd, re.I)
-    if site_match:
-        return "open_site", {"site": site_match.group(1)}
+    # Open specific website (explicit web/browser cues or web-only destinations)
+    explicit_web_match = re.search(
+        r"\b(?:open|launch|kholo)\s+(?:the\s+)?"
+        r"(youtube|chatgpt|whatsapp|google|github|reddit|wikipedia|twitter|gmail|netflix|amazon)"
+        r"(?:\.com)?\s*(?:website|web\s*site|web\s*app|web|in\s+(?:the\s+)?browser|on\s+(?:the\s+)?browser)\b",
+        cmd,
+        re.I,
+    )
+    if explicit_web_match:
+        return "open_site", {"site": explicit_web_match.group(1).lower()}
 
-    # Open specific application
-    open_app_match = re.search(r"\b(?:open|launch|start|run|kholo|chalao)\s+([a-z0-9 _\-]+)\b", cmd, re.I)
+    domain_site_match = re.search(
+        r"\b(?:open|launch|kholo)\s+(youtube|chatgpt|whatsapp|google|github|reddit|wikipedia|twitter|gmail|netflix|amazon)\.com\b",
+        cmd,
+        re.I,
+    )
+    if domain_site_match:
+        return "open_site", {"site": domain_site_match.group(1).lower()}
+
+    site_match = re.search(
+        r"\b(?:open|launch|kholo)\s+(youtube|google|github|reddit|wikipedia|twitter|gmail|netflix|amazon)\b",
+        cmd,
+        re.I,
+    )
+    if site_match:
+        return "open_site", {"site": site_match.group(1).lower()}
+
+    # Open specific application (includes desktop apps like ChatGPT, WhatsApp, VS Code, Chrome, Notepad, Calculator)
+    open_app_match = re.search(r"\b(?:open|launch|start|run|kholo|chalao)\s+(?:the\s+)?([a-z0-9 _\-]+)\b", cmd, re.I)
     if open_app_match:
         target = open_app_match.group(1).strip()
-        norm = normalize_app_name(target)
+        target_clean = re.sub(r"\s+(?:desktop\s+app|desktop|application|app)$", "", target, flags=re.I).strip()
+        norm = normalize_app_name(target_clean)
         if norm in APP_ALIASES or norm in BUILTIN_COMMANDS:
             return "open_app", {"app": norm}
 
@@ -589,7 +626,7 @@ def match_deterministic_intent(user_text: str, context: ConversationContext) -> 
         q = re.sub(
             r"^(?:search\s+(?:the\s+internet|the\s+web|google|online|for)?\s*|find\s+(?:me\s+)?(?:information\s+(?:about|on)\s+)?|look\s+up\s+)",
             "",
-            raw.strip(" ?!."),
+            raw_clean.strip(" ?!."),
             flags=re.I,
         ).strip()
         q = re.sub(r"\b(?:on|in)\s+(?:youtube|google)\b", "", q, flags=re.I).strip()

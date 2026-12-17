@@ -10,10 +10,13 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import webbrowser
 import winreg
-from typing import Optional, Dict, Tuple, List
+from typing import Optional, Dict, Tuple, List, Any
 import psutil
+
+from modules.action_result import ActionResult, ActionStatus, make_action_result
 
 
 # Canonical aliases mapping user spoken names to app keys
@@ -113,6 +116,9 @@ def normalize_app_name(raw_name: str) -> str:
         if cleaned.endswith(" " + filler):
             cleaned = cleaned[:-len(filler) - 1].strip()
 
+    if not cleaned:
+        return ""
+
     # Exact match in canonical keys
     if cleaned in APP_ALIASES:
         return cleaned
@@ -122,25 +128,93 @@ def normalize_app_name(raw_name: str) -> str:
         if cleaned == canonical or cleaned in aliases:
             return canonical
         for alias in aliases:
-            if alias in cleaned or cleaned in alias:
+            if alias in cleaned or (len(cleaned) >= 2 and cleaned in alias):
                 return canonical
 
     return cleaned
 
 
 def is_protocol_registered(protocol_name: str) -> bool:
-    """Checks whether a URI protocol scheme (e.g. 'whatsapp', 'chatgpt') is registered in Windows Registry."""
+    """
+    Checks whether a URI protocol scheme (e.g. 'whatsapp', 'chatgpt') has an actual
+    registered launch handler in Windows Registry (not just an empty protocol key).
+    """
     if not sys.platform.startswith("win"):
         return False
     proto = protocol_name.rstrip(":")
     for root_key in (winreg.HKEY_CLASSES_ROOT, winreg.HKEY_CURRENT_USER):
         sub = proto if root_key == winreg.HKEY_CLASSES_ROOT else rf"Software\Classes\{proto}"
         try:
-            with winreg.OpenKey(root_key, sub):
-                return True
+            with winreg.OpenKey(root_key, sub) as base_key:
+                # 1. Classic shell\open\command handler
+                try:
+                    with winreg.OpenKey(base_key, r"shell\open\command") as cmd_key:
+                        val, _ = winreg.QueryValueEx(cmd_key, "")
+                        if str(val or "").strip():
+                            return True
+                except Exception:
+                    pass
+                # 2. COM DelegateExecute handler
+                try:
+                    with winreg.OpenKey(base_key, r"shell\open\DropTarget"):
+                        return True
+                except Exception:
+                    pass
+                try:
+                    with winreg.OpenKey(base_key, r"shell\open\command") as cmd_key:
+                        de, _ = winreg.QueryValueEx(cmd_key, "DelegateExecute")
+                        if str(de or "").strip():
+                            return True
+                except Exception:
+                    pass
+                # 3. UWP / Packaged Application handler
+                try:
+                    with winreg.OpenKey(base_key, "Application") as app_key:
+                        for attr in ("AppUserModelID", "ActivatableClassId"):
+                            try:
+                                aval, _ = winreg.QueryValueEx(app_key, attr)
+                                if str(aval or "").strip():
+                                    return True
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
         except Exception:
             pass
     return False
+
+
+def scan_start_apps(timeout: float = 4.0) -> Dict[str, str]:
+    """
+    Discover Windows 11 packaged / Store / Start apps (MSIX & AUMID) via Get-StartApps.
+    Maps lowercase app names to 'shell:AppsFolder\\<AppID>'.
+    """
+    apps: Dict[str, str] = {}
+    if not sys.platform.startswith("win"):
+        return apps
+    try:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", "Get-StartApps | Select-Object Name,AppID | ConvertTo-Json -Compress"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            creationflags=creationflags,
+        )
+        if res.returncode != 0 or not (res.stdout or "").strip():
+            return apps
+        parsed = json.loads(res.stdout.strip())
+        items = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else [])
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            name = str(it.get("Name") or "").strip().lower()
+            appid = str(it.get("AppID") or "").strip()
+            if name and appid:
+                apps[name] = f"shell:AppsFolder\\{appid}"
+    except Exception as e:
+        print(f"[AppManager] StartApps scan notice: {e}")
+    return apps
 
 
 def get_app_paths_registry() -> Dict[str, str]:
@@ -200,7 +274,12 @@ def refresh_app_cache() -> Dict[str, str]:
     shortcuts = scan_start_menu_shortcuts()
     cache.update(shortcuts)
 
-    # 2. Registry App Paths
+    # 2. Windows 11 StartApps / MSIX shell:AppsFolder entries
+    start_apps = scan_start_apps()
+    for k, v in start_apps.items():
+        cache.setdefault(k, v)
+
+    # 3. Registry App Paths
     reg = get_app_paths_registry()
     cache.update(reg)
 
@@ -232,44 +311,73 @@ def get_cached_apps() -> Dict[str, str]:
     return refresh_app_cache()
 
 
+def _find_start_app_target(app_key: str, cached: Dict[str, str]) -> Optional[str]:
+    """Match a canonical app_key against cached/live shell:AppsFolder entries."""
+    search_names = [app_key] + APP_ALIASES.get(app_key, [])
+    # Exact match first
+    for name in search_names:
+        val = cached.get(name.lower())
+        if val and val.startswith("shell:AppsFolder\\"):
+            return val
+    # Prefix/substring match (e.g. 'chatgpt classic' or 'whatsapp beta')
+    for cname, val in cached.items():
+        if not isinstance(val, str) or not val.startswith("shell:AppsFolder\\"):
+            continue
+        for name in search_names:
+            nl = name.lower()
+            if nl == cname or cname.startswith(nl + " ") or nl in cname:
+                return val
+    return None
+
+
 def find_application_path(app_key: str) -> Optional[str]:
     """
     Locates an application executable using multi-tier discovery:
     1. Built-in system command/protocol
-    2. Registered Windows URI protocol (e.g. whatsapp:, chatgpt:)
-    3. Common executable candidates
-    4. Cached / live registry App Paths & Start Menu shortcuts
-    5. Windows PATH resolution
+    2. Common direct GUI executable candidates (preferring Code.exe over code.cmd)
+    3. Windows 11 MSIX / StartApps (shell:AppsFolder\\<AppID>)
+    4. Validated Windows URI protocol (e.g. whatsapp:, chatgpt:)
+    5. Cached / live registry App Paths & Start Menu shortcuts
+    6. Windows PATH resolution
     """
     # 1. Built-in command or protocol
     if app_key in BUILTIN_COMMANDS:
         return BUILTIN_COMMANDS[app_key]
 
-    # 2. Registered Windows URI protocol
-    if app_key in APP_PROTOCOLS:
-        proto = APP_PROTOCOLS[app_key]
-        if is_protocol_registered(proto):
-            return proto
-
-    # 3. Common direct binary candidates
+    # 2. Common direct binary candidates (prefer native .exe over .cmd/.bat shims)
     direct_candidates = {
-        "vscode": ["code.cmd", "code.exe",
-                   os.path.expandvars(r"%LOCALAPPDATA%\Programs\Microsoft VS Code\Code.exe"),
-                   os.path.expandvars(r"%ProgramFiles%\Microsoft VS Code\Code.exe")],
-        "chrome": ["chrome.exe",
-                   os.path.expandvars(r"%ProgramFiles%\Google\Chrome\Application\chrome.exe"),
-                   os.path.expandvars(r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe")],
-        "edge": ["msedge.exe",
-                 os.path.expandvars(r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"),
-                 os.path.expandvars(r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe")],
-        "whatsapp": ["WhatsApp.exe",
-                     os.path.expandvars(r"%LOCALAPPDATA%\WhatsApp\WhatsApp.exe"),
-                     os.path.expandvars(r"%LOCALAPPDATA%\Programs\WhatsApp\WhatsApp.exe")],
-        "chatgpt": ["ChatGPT.exe",
-                    os.path.expandvars(r"%LOCALAPPDATA%\Programs\ChatGPT\ChatGPT.exe")],
-        "spotify": ["Spotify.exe",
-                    os.path.expandvars(r"%APPDATA%\Spotify\Spotify.exe")],
-        "discord": [os.path.expandvars(r"%LOCALAPPDATA%\Discord\Update.exe")],
+        "vscode": [
+            os.path.expandvars(r"%LOCALAPPDATA%\Programs\Microsoft VS Code\Code.exe"),
+            os.path.expandvars(r"%ProgramFiles%\Microsoft VS Code\Code.exe"),
+            "Code.exe",
+            "code.cmd",
+        ],
+        "chrome": [
+            os.path.expandvars(r"%ProgramFiles%\Google\Chrome\Application\chrome.exe"),
+            os.path.expandvars(r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"),
+            "chrome.exe",
+        ],
+        "edge": [
+            os.path.expandvars(r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"),
+            os.path.expandvars(r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe"),
+            "msedge.exe",
+        ],
+        "whatsapp": [
+            os.path.expandvars(r"%LOCALAPPDATA%\WhatsApp\WhatsApp.exe"),
+            os.path.expandvars(r"%LOCALAPPDATA%\Programs\WhatsApp\WhatsApp.exe"),
+            "WhatsApp.exe",
+        ],
+        "chatgpt": [
+            os.path.expandvars(r"%LOCALAPPDATA%\Programs\ChatGPT\ChatGPT.exe"),
+            "ChatGPT.exe",
+        ],
+        "spotify": [
+            os.path.expandvars(r"%APPDATA%\Spotify\Spotify.exe"),
+            "Spotify.exe",
+        ],
+        "discord": [
+            os.path.expandvars(r"%LOCALAPPDATA%\Discord\Update.exe"),
+        ],
     }
     if app_key in direct_candidates:
         for c in direct_candidates[app_key]:
@@ -277,17 +385,28 @@ def find_application_path(app_key: str) -> Optional[str]:
             if found and (os.path.isfile(found) or shutil.which(found)):
                 return found
 
-    # 4. Search cached apps (shortcuts and App Paths)
+    # 3. Cached or live Windows 11 MSIX / StartApps (shell:AppsFolder)
     cached = get_cached_apps()
+    apps_folder_target = _find_start_app_target(app_key, cached)
+    if apps_folder_target:
+        return apps_folder_target
+
+    # 4. Validated Windows URI protocol (only when an actual handler is registered)
+    if app_key in APP_PROTOCOLS:
+        proto = APP_PROTOCOLS[app_key]
+        if is_protocol_registered(proto):
+            return proto
+
+    # 5. Search cached apps (shortcuts and App Paths)
     if app_key in cached and (os.path.exists(cached[app_key]) or cached[app_key].endswith(":")):
         return cached[app_key]
 
     for name, path in cached.items():
         if app_key in name or name in app_key:
-            if os.path.exists(path):
+            if isinstance(path, str) and (os.path.exists(path) or path.startswith("shell:AppsFolder\\")):
                 return path
 
-    # 5. PATH resolution
+    # 6. PATH resolution
     which_res = shutil.which(app_key)
     if which_res:
         return which_res
@@ -295,64 +414,268 @@ def find_application_path(app_key: str) -> Optional[str]:
     return None
 
 
-def launch_application(raw_name: str) -> Tuple[bool, str, Optional[str]]:
+DEFAULT_APP_VERIFY_TIMEOUT = 2.5
+DEFAULT_MSIX_VERIFY_TIMEOUT = 4.0
+
+
+def _target_match_hints(app_key: str, target: str) -> Tuple[set, List[str]]:
+    """Build expected process image names and window title/process search terms."""
+    proc_targets = {t.lower() for t in APP_PROCESS_MAP.get(app_key, [])}
+    if target and not target.endswith(":") and not target.startswith("shell:"):
+        base = os.path.basename(target).lower()
+        if base.endswith(".exe"):
+            proc_targets.add(base)
+
+    title_terms = [app_key] + APP_ALIASES.get(app_key, [])[:3]
+    if target and target.startswith("shell:AppsFolder\\"):
+        aumid = target[len("shell:AppsFolder\\"):]
+        pkg_part = aumid.split("!")[0].split("_")[0].lower()
+        for tok in pkg_part.replace("-", ".").split("."):
+            if len(tok) >= 4 and tok not in ("microsoft", "windows", "desktop", "classic", "app"):
+                title_terms.append(tok)
+                proc_targets.add(f"{tok}.exe")
+
+    dedup_terms = []
+    seen = set()
+    for t in title_terms:
+        tl = t.lower().strip()
+        if tl and tl not in seen:
+            seen.add(tl)
+            dedup_terms.append(tl)
+    return proc_targets, dedup_terms
+
+
+def _snapshot_target_presence(app_key: str, target: str) -> Dict[str, Any]:
+    """Capture a baseline snapshot of matching PIDs and HWNDs before launching."""
+    proc_targets, title_terms = _target_match_hints(app_key, target)
+    pids: Dict[int, str] = {}
+    hwnds: Dict[int, Dict[str, Any]] = {}
+
+    try:
+        for proc in psutil.process_iter(["pid", "name"]):
+            pname = (proc.info.get("name") or "").lower()
+            if pname and pname in proc_targets:
+                pids[int(proc.info["pid"])] = proc.info["name"]
+    except Exception:
+        pass
+
+    try:
+        from modules.app_automation import list_open_windows
+        for w in list_open_windows():
+            w_title = (w.get("title") or "").lower()
+            w_proc = (w.get("process") or "").lower()
+            if w_proc in proc_targets or any(t in w_title or t in w_proc for t in title_terms):
+                hwnds[int(w["hwnd"])] = w
+    except Exception:
+        pass
+
+    return {"pids": pids, "hwnds": hwnds}
+
+
+def _verify_app_launch(
+    app_key: str,
+    target: str,
+    proc: Optional[Any],
+    timeout: float = DEFAULT_APP_VERIFY_TIMEOUT,
+    baseline: Optional[Dict[str, Any]] = None,
+) -> Tuple[str, Dict[str, Any]]:
     """
-    Launches a Windows application by natural name.
-    If the desktop app is not installed, seamlessly falls back to official web app.
-    Returns (success: bool, spoken_reply: str, canonical_key: Optional[str]).
+    Poll briefly to verify whether a dispatched launch produced a NEW target process or window.
+    Never returns COMPLETED solely because Popen is alive, and never mistakes a pre-existing
+    process/window for a newly verified launch.
+    """
+    base = baseline or {"pids": {}, "hwnds": {}}
+    base_pids = set(base.get("pids", {}).keys())
+    base_hwnds = set(base.get("hwnds", {}).keys())
+    is_packaged = target.startswith("shell:AppsFolder\\")
+    is_shim = target.lower().endswith((".cmd", ".bat"))
+
+    deadline = time.time() + max(0.2, float(timeout))
+    while time.time() <= deadline:
+        if proc is not None and not is_packaged and not is_shim:
+            rc = proc.poll()
+            if rc is not None and rc != 0:
+                return ActionStatus.FAILED, {"returncode": rc, "target": target, "stage": "failed"}
+
+        snap = _snapshot_target_presence(app_key, target)
+        new_pids = [pid for pid in snap["pids"] if pid not in base_pids]
+        new_hwnds = [hwnd for hwnd in snap["hwnds"] if hwnd not in base_hwnds]
+
+        if new_hwnds:
+            hwnd = new_hwnds[0]
+            w = snap["hwnds"][hwnd]
+            return ActionStatus.COMPLETED, {
+                "verified_by": "new_window",
+                "hwnd": hwnd,
+                "pid": w.get("pid"),
+                "title": w.get("title"),
+                "process": w.get("process"),
+                "target": target,
+                "stage": "verified",
+            }
+        if new_pids:
+            pid = new_pids[0]
+            return ActionStatus.COMPLETED, {
+                "verified_by": "new_process",
+                "pid": pid,
+                "process": snap["pids"][pid],
+                "target": target,
+                "stage": "verified",
+            }
+        time.sleep(0.15)
+
+    ev: Dict[str, Any] = {"target": target, "stage": "timed_out", "dispatched": True}
+    if proc is not None and getattr(proc, "pid", None):
+        ev["dispatch_pid"] = proc.pid
+    if base_pids or base_hwnds:
+        ev["verified_by"] = "preexisting_only"
+        ev["preexisting_pids"] = sorted(base_pids)
+        ev["preexisting_hwnds"] = sorted(base_hwnds)
+        ev["note"] = "Matching process/window already existed before launch; no new instance verified."
+    else:
+        ev["verified_by"] = "none"
+        ev["note"] = "Dispatched, but no target process or window appeared within timeout."
+    return ActionStatus.UNCERTAIN, ev
+
+
+def launch_application_verified(raw_name: str, verify_timeout: Optional[float] = None) -> ActionResult:
+    """
+    Launches a Windows application by natural name with explicit lifecycle verification.
+    Distinguishes COMPLETED, FAILED, and UNCERTAIN (never claims completion from dispatch alone).
     """
     app_key = normalize_app_name(raw_name)
-    target = find_application_path(app_key)
+    if not app_key:
+        return make_action_result(
+            "open_app", ActionStatus.FAILED, "No application name was provided.", error="empty_target"
+        )
 
+    target = find_application_path(app_key)
     display_name = app_key.replace("vscode", "VS Code").replace("chatgpt", "ChatGPT").replace("whatsapp", "WhatsApp").title()
 
     if not target:
-        # Check if an official Web Fallback exists
         if app_key in WEB_FALLBACKS:
             web_url, web_name = WEB_FALLBACKS[app_key]
-            webbrowser.open(web_url)
-            reply = f"{display_name} desktop app is not installed. Opening {web_name} in your browser."
-            return True, reply, app_key
+            opened = webbrowser.open(web_url)
+            if opened:
+                return make_action_result(
+                    "open_app",
+                    ActionStatus.UNCERTAIN,
+                    f"{display_name} desktop app is not installed. Requested {web_name} in your browser.",
+                    evidence={"method": "web_fallback", "url": web_url, "stage": "dispatched"},
+                    target=app_key,
+                )
+            return make_action_result(
+                "open_app",
+                ActionStatus.FAILED,
+                f"{display_name} desktop app is not installed and browser fallback failed.",
+                error="web_fallback_failed",
+                target=app_key,
+            )
 
-        # Graceful failure without popping up Windows error dialog
-        return False, f"Sorry Sir, I could not find {display_name} on this computer.", None
+        return make_action_result(
+            "open_app",
+            ActionStatus.FAILED,
+            f"Sorry Sir, I could not find {display_name} on this computer.",
+            error="app_not_found",
+            target=None,
+        )
 
+    baseline = _snapshot_target_presence(app_key, target)
+    eff_timeout = verify_timeout if verify_timeout is not None else (
+        DEFAULT_MSIX_VERIFY_TIMEOUT if target.startswith("shell:AppsFolder\\") else DEFAULT_APP_VERIFY_TIMEOUT
+    )
+
+    proc = None
+    dispatch_method = "popen"
     try:
-        if target.endswith(":") or target.startswith("ms-settings:") or target.startswith("microsoft.windows.") or target.startswith("calc:"):
-            # Protocol activation (e.g. 'whatsapp:', 'chatgpt:', 'ms-settings:')
+        if target.startswith("shell:AppsFolder\\"):
+            dispatch_method = "apps_folder"
+            proc = subprocess.Popen(["explorer.exe", target], shell=False)
+        elif target.endswith(":") or target.startswith("ms-settings:") or target.startswith("microsoft.windows.") or target.startswith("calc:"):
+            dispatch_method = "protocol"
             os.startfile(target)
         elif target.lower().endswith(".lnk"):
-            # Shell shortcut activation
+            dispatch_method = "shortcut"
             os.startfile(target)
+        elif target.lower().endswith((".cmd", ".bat")):
+            dispatch_method = "cmd_shim"
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = subprocess.Popen(["cmd.exe", "/c", target], shell=False, creationflags=creationflags)
         else:
-            # Standalone binary
-            subprocess.Popen([target], shell=False)
-
-        # Varied natural confirmations
-        confirmations = {
-            "vscode": "Launching VS Code now.",
-            "chrome": "Opening Google Chrome.",
-            "notepad": "Opening Notepad.",
-            "calculator": "Starting Calculator.",
-            "explorer": "Opening File Explorer.",
-            "edge": "Opening Microsoft Edge.",
-            "settings": "Opening Windows Settings.",
-            "taskmgr": "Opening Task Manager.",
-            "whatsapp": "Opening WhatsApp.",
-            "chatgpt": "Opening ChatGPT.",
-            "spotify": "Opening Spotify.",
-        }
-        reply = confirmations.get(app_key, f"Opening {display_name}.")
-        return True, reply, app_key
+            dispatch_method = "popen"
+            proc = subprocess.Popen([target], shell=False)
     except Exception as e:
         print(f"[AppManager] Launch error for {app_key} ({target}): {e}")
-        # If protocol activation failed, try web fallback if available
         if app_key in WEB_FALLBACKS:
             web_url, web_name = WEB_FALLBACKS[app_key]
-            webbrowser.open(web_url)
-            return True, f"Could not launch {display_name} desktop app. Opening {web_name} in your browser instead.", app_key
+            if webbrowser.open(web_url):
+                return make_action_result(
+                    "open_app",
+                    ActionStatus.UNCERTAIN,
+                    f"Could not launch {display_name} desktop app ({e}). Requested {web_name} in your browser instead.",
+                    evidence={"method": "web_fallback", "url": web_url, "stage": "dispatched"},
+                    error=str(e),
+                    target=app_key,
+                )
+        return make_action_result(
+            "open_app",
+            ActionStatus.FAILED,
+            f"Failed to launch {display_name}: {e}",
+            evidence={"method": dispatch_method, "target": target, "stage": "failed"},
+            error=str(e),
+            target=None,
+        )
 
-        return False, f"Failed to launch {display_name}.", None
+    status, evidence = _verify_app_launch(app_key, target, proc, timeout=eff_timeout, baseline=baseline)
+    evidence["method"] = dispatch_method
+
+    if status == ActionStatus.COMPLETED:
+        confirmations = {
+            "vscode": "Opened VS Code.",
+            "chrome": "Opened Google Chrome.",
+            "notepad": "Opened Notepad.",
+            "calculator": "Opened Calculator.",
+            "explorer": "Opened File Explorer.",
+            "edge": "Opened Microsoft Edge.",
+            "settings": "Opened Windows Settings.",
+            "taskmgr": "Opened Task Manager.",
+            "whatsapp": "Opened WhatsApp.",
+            "chatgpt": "Opened ChatGPT.",
+            "spotify": "Opened Spotify.",
+        }
+        msg = confirmations.get(app_key, f"Opened {display_name}.")
+        return make_action_result("open_app", ActionStatus.COMPLETED, msg, evidence=evidence, target=app_key)
+
+    if status == ActionStatus.FAILED:
+        return make_action_result(
+            "open_app",
+            ActionStatus.FAILED,
+            f"Launch failed for {display_name} (process exited with code {evidence.get('returncode')}).",
+            evidence=evidence,
+            error=f"exit_code_{evidence.get('returncode')}",
+            target=None,
+        )
+
+    if evidence.get("verified_by") == "preexisting_only":
+        uncertain_msg = f"Launch dispatched for {display_name}, and an existing instance was already running, so I could not verify a new window opened."
+    else:
+        uncertain_msg = f"Launch requested for {display_name}, but I could not verify whether it opened."
+    return make_action_result(
+        "open_app",
+        ActionStatus.UNCERTAIN,
+        uncertain_msg,
+        evidence=evidence,
+        target=app_key,
+    )
+
+
+def launch_application(raw_name: str) -> Tuple[bool, str, Optional[str]]:
+    """
+    Backward-compatible wrapper around launch_application_verified().
+    Returns (success: bool, spoken_reply: str, canonical_key: Optional[str]).
+    """
+    res = launch_application_verified(raw_name)
+    return (res.status == ActionStatus.COMPLETED, res.message, res.target)
 
 
 def close_application(raw_name: str) -> Tuple[bool, str]:

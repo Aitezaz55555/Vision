@@ -1,7 +1,7 @@
 # ==============================================================================
 # VISION 1.2 - Desktop Shortcut Generator
-# Creates a portable desktop shortcut pointing to run_vision_portable.bat
-# Dynamically resolves the USB drive letter and runs without admin privileges.
+# Creates a desktop shortcut pointing to the self-bootstrapping PowerShell launcher.
+# The shortcut resolves the project folder dynamically and does not require a batch launcher.
 # ==============================================================================
 
 [CmdletBinding()]
@@ -23,14 +23,16 @@ try {
         $scriptDir = (Get-Item -Path ".").FullName
     }
 
-    $vbsLauncher = Join-Path $scriptDir "run_vision_silent.vbs"
-    $targetBatch = Join-Path $scriptDir "run_vision_portable.bat"
-    if (-not (Test-Path $targetBatch)) {
-        $targetBatch = Join-Path $scriptDir "run_vision.bat"
+    $launcher = Join-Path $scriptDir "run_vision.ps1"
+    if (-not (Test-Path -LiteralPath $launcher -PathType Leaf)) {
+        throw "run_vision.ps1 is missing from $scriptDir"
     }
 
     $customIcon = Join-Path $scriptDir "assets\vision.ico"
-    $wscriptExe = Join-Path $env:SystemRoot "System32\wscript.exe"
+    $powershellExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+    if (-not (Test-Path -LiteralPath $powershellExe -PathType Leaf)) {
+        throw "Windows PowerShell was not found at $powershellExe"
+    }
 
     # 2. Resolve the actual Windows Shell Desktop first (OneDrive may redirect it).
     $wshShell = New-Object -ComObject WScript.Shell
@@ -73,22 +75,9 @@ try {
     # 3. Create the shortcut in the resolved Desktop directory.
     $shortcut = $wshShell.CreateShortcut($shortcutPath)
 
-    $pythonwExe = Join-Path $scriptDir ".venv\Scripts\pythonw.exe"
-    if (-not (Test-Path $pythonwExe)) {
-        $pythonwExe = Join-Path $scriptDir ".venv\pythonw.exe"
-    }
-    $visionScript = Join-Path $scriptDir "vision.py"
-
-    # 4. Route silent desktop launches through the VBS environment and logging setup.
-    if (Test-Path $vbsLauncher) {
-        $shortcut.TargetPath = $wscriptExe
-        $shortcut.Arguments = "`"$vbsLauncher`""
-    } elseif ((Test-Path $pythonwExe) -and (Test-Path $visionScript)) {
-        $shortcut.TargetPath = $pythonwExe
-        $shortcut.Arguments = "`"$visionScript`""
-    } else {
-        $shortcut.TargetPath = $targetBatch
-    }
+    # 4. The PS launcher creates/repairs .venv before starting the app.
+    $shortcut.TargetPath = $powershellExe
+    $shortcut.Arguments = "-NoLogo -NoProfile -ExecutionPolicy Bypass -File `"$launcher`""
     $shortcut.WorkingDirectory = $scriptDir
     $shortcut.Description = "VISION AI - Advanced Desktop Voice Assistant"
 
@@ -105,15 +94,8 @@ try {
     $localShortcutPath = Join-Path $scriptDir "VISION AI.lnk"
     try {
         $localShortcut = $wshShell.CreateShortcut($localShortcutPath)
-        if (Test-Path $vbsLauncher) {
-            $localShortcut.TargetPath = $wscriptExe
-            $localShortcut.Arguments = "`"$vbsLauncher`""
-        } elseif ((Test-Path $pythonwExe) -and (Test-Path $visionScript)) {
-            $localShortcut.TargetPath = $pythonwExe
-            $localShortcut.Arguments = "`"$visionScript`""
-        } else {
-            $localShortcut.TargetPath = $targetBatch
-        }
+        $localShortcut.TargetPath = $powershellExe
+        $localShortcut.Arguments = "-NoLogo -NoProfile -ExecutionPolicy Bypass -File `"$launcher`""
         $localShortcut.WorkingDirectory = $scriptDir
         $localShortcut.Description = "VISION AI - Advanced Desktop Voice Assistant"
         if (Test-Path $customIcon) {

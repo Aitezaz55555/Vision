@@ -19,6 +19,7 @@ KNOWN_WEBSITES = {
     "twitter": "https://twitter.com",
     "x": "https://x.com",
     "gmail": "https://mail.google.com",
+    "whatsapp": "https://web.whatsapp.com",
     "maps": "https://maps.google.com",
     "netflix": "https://www.netflix.com",
     "amazon": "https://www.amazon.com",

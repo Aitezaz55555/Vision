@@ -367,6 +367,16 @@ def set_vision_state(state: str, text: str = "", result: str = "", mic_state: st
             except Exception as e:
                 print(f"[State Write Error] {p}: {e}")
 
+        if request_id and result and state in ("response_ready", "error", "interrupted"):
+            emit_hud_response(
+                request_id=request_id,
+                text=text,
+                result=result,
+                state=state,
+                hud_status=resolved_hud,
+                error=error,
+            )
+
         # Write text for backward compatibility
         simple_txt = "speaking" if state == "speaking" else "idle"
         for p in (STATE_FILE, FALLBACK_STATE_FILE):
@@ -375,6 +385,61 @@ def set_vision_state(state: str, text: str = "", result: str = "", mic_state: st
                     f.write(simple_txt)
             except Exception:
                 pass
+
+
+RESPONSES_DIR = os.path.join(DATA_DIR, "responses")
+_resp_seq = 0
+_resp_lock = threading.Lock()
+_emitted_resp_keys: Dict[str, Tuple[str, str]] = {}
+
+
+def emit_hud_response(
+    request_id: str,
+    text: str,
+    result: str,
+    state: str = "response_ready",
+    hud_status: str = "RESPONSE READY",
+    error: str = "",
+    responses_dir: Optional[str] = None,
+) -> Optional[str]:
+    """
+    Persist a terminal/displayable response into an atomic per-request file under data/responses/
+    so rapid sequential completions never overwrite intermediate HUD replies.
+    """
+    global _resp_seq
+    if not request_id or not result:
+        return None
+    target_dir = responses_dir or RESPONSES_DIR
+    with _resp_lock:
+        prev = _emitted_resp_keys.get(request_id)
+        if prev == (state, result):
+            return None
+        _emitted_resp_keys[request_id] = (state, result)
+        if len(_emitted_resp_keys) > 256:
+            oldest_key = next(iter(_emitted_resp_keys))
+            _emitted_resp_keys.pop(oldest_key, None)
+        _resp_seq += 1
+        seq = _resp_seq
+
+    safe_rid = re.sub(r"[^A-Za-z0-9_.\-]", "_", str(request_id))[:80]
+    fname = f"{int(time.time() * 1000)}_{seq:06d}_{safe_rid}.json"
+    fpath = os.path.join(target_dir, fname)
+    payload = {
+        "seq": seq,
+        "request_id": request_id,
+        "text": text,
+        "result": result,
+        "state": state,
+        "hud_status": hud_status,
+        "error": error,
+        "timestamp": time.time(),
+    }
+    try:
+        _atomic_write_json(fpath, payload)
+        return fpath
+    except Exception as e:
+        print(f"[Response Queue Error] {fpath}: {e}")
+        return None
 
 
 def set_speaking(flag):
@@ -1518,7 +1583,31 @@ def ask_followup(question, timeout=8, phrase_time=8):
     return listen_for_command(timeout=timeout, phrase_time=phrase_time)
 
 
+_intent_result_tls = threading.local()
+
+
+def _record_tls_result(res):
+    _intent_result_tls.last_result = res
+    return res
+
+
+def execute_intent_result(intent, args, original_command):
+    """
+    Execute an intent and return a consistent ActionResult contract.
+    Preserves compatibility with callers/tests that mock execute_intent().
+    """
+    from modules.action_result import normalize_action_result
+    _intent_result_tls.last_result = None
+    raw = execute_intent(intent, args, original_command)
+    tls_res = getattr(_intent_result_tls, "last_result", None)
+    _intent_result_tls.last_result = None
+    if tls_res is not None and isinstance(raw, str) and raw == tls_res.message:
+        return tls_res
+    return normalize_action_result(intent, raw)
+
+
 def execute_intent(intent, args, original_command):
+    from modules.action_result import ActionStatus, make_action_result, normalize_action_result
     reply = ""
 
     # Execution-boundary capability & argument enforcement
@@ -1528,20 +1617,34 @@ def execute_intent(intent, args, original_command):
         raw_text=str(original_command or ""),
     )
     if not allowed:
+        _record_tls_result(make_action_result(intent, ActionStatus.FAILED, perm_msg, error="permission_denied"))
         speak(perm_msg)
         return perm_msg
 
     # Windows Applications
     if intent == "open_app":
+        from modules.apps import launch_application_verified
         app_target = args.get("app", "")
-        ok, reply, key = launch_application(app_target)
-        context.update_action("open_app", {"app": key or app_target}, reply)
+        res = launch_application_verified(app_target)
+        reply = res.message
+        if res.status != ActionStatus.FAILED:
+            context.update_action("open_app", {"app": res.target or app_target}, reply)
+        log_audit_event(
+            "open_app_result",
+            actor="executor",
+            target=str(app_target),
+            status=res.status.lower(),
+            details=res.evidence,
+        )
+        _record_tls_result(res)
         speak(reply)
+        return reply
 
     elif intent == "close_app":
         app_target = args.get("app", "")
         ok, reply = close_application(app_target)
         context.update_action("close_app", {"app": app_target}, reply)
+        _record_tls_result(normalize_action_result("close_app", (ok, reply, app_target), evidence={"app": app_target}))
         speak(reply)
 
     elif intent == "switch_app":
@@ -1549,11 +1652,13 @@ def execute_intent(intent, args, original_command):
         ok, reply = switch_to_application(app_target)
         if ok:
             context.update_action("open_app", {"app": app_target}, reply)
+        _record_tls_result(normalize_action_result("switch_app", (ok, reply, app_target), evidence={"app": app_target}))
         speak(reply)
 
     elif intent == "check_app_running":
         app_target = args.get("app", "")
         running, reply = is_application_running(app_target)
+        _record_tls_result(make_action_result("check_app_running", ActionStatus.COMPLETED, reply, evidence={"running": running, "app": app_target}, target=app_target))
         speak(reply)
 
     elif intent == "open_project_vscode":
@@ -1561,6 +1666,7 @@ def execute_intent(intent, args, original_command):
         ok, reply = open_project_in_vscode(proj)
         if ok:
             context.update_action("open_app", {"app": "vscode"}, reply)
+        _record_tls_result(normalize_action_result("open_project_vscode", (ok, reply, "vscode"), evidence={"project": proj}))
         speak(reply)
 
     elif intent == "create_folder":
@@ -1569,11 +1675,13 @@ def execute_intent(intent, args, original_command):
         ok, reply, path = create_safe_folder(fname, location=loc)
         if ok and path:
             context.update_action("open_folder", {"folder": path}, reply)
+        _record_tls_result(normalize_action_result("create_folder", (ok, reply, path), evidence={"path": path}))
         speak(reply)
 
     elif intent == "clarify_action":
         act = args.get("action", "do that")
         reply = f"Which application or target would you like me to {act}, Sir?"
+        _record_tls_result(make_action_result("clarify_action", ActionStatus.UNCERTAIN, reply, evidence={"action": act}))
         speak(reply)
 
     # Browser & Web
@@ -1581,6 +1689,8 @@ def execute_intent(intent, args, original_command):
         site_target = args.get("site", "")
         ok, reply, key = open_website(site_target)
         context.update_action("open_site", {"site": key or site_target}, reply)
+        res_st = ActionStatus.UNCERTAIN if ok else ActionStatus.FAILED
+        _record_tls_result(make_action_result("open_site", res_st, reply, evidence={"site": key or site_target, "dispatched": ok}, error="" if ok else "open_site_failed", target=key or site_target))
         speak(reply)
 
     elif intent == "search":
@@ -2463,7 +2573,7 @@ def process_command(command, input_method="voice", request_id=""):
             plan_res = get_task_planner().execute_plan(
                 original,
                 context,
-                lambda i, a, c: execute_intent(i, a, c),
+                lambda i, a, c: execute_intent_result(i, a, c).to_dict(),
                 state_callback=set_vision_state,
             )
             reply_str = str(plan_res.get("summary") or "Task completed.")
@@ -2497,19 +2607,30 @@ def process_command(command, input_method="voice", request_id=""):
             if reply:
                 db_append_turn("assistant", reply, input_method=input_method, intent="chat")
         else:
-            reply = execute_intent(intent, args, original)
-            reply_str = str(reply or "")
-            if reply_str and not tts_manager.cancel_event.is_set():
+            act_res = execute_intent_result(intent, args, original)
+            reply_str = act_res.message
+            act_status = act_res.status
+            err_detail = act_res.error
+            if reply_str:
                 context.add_turn(original, reply_str, intent)
                 save_conversation(original, reply_str)
                 db_append_turn("assistant", reply_str, input_method=input_method, intent=intent)
+                is_err = (act_status == "FAILED")
+                hud_st = (
+                    "ACTION FAILED" if is_err else
+                    ("RESEARCH COMPLETE" if intent == "search" else
+                     ("ACTION UNCERTAIN" if act_status == "UNCERTAIN" else
+                      ("CONFIRMATION REQUIRED" if act_status == "STARTED" else "RESPONSE READY")))
+                )
+                state_name = "error" if is_err else ("interrupted" if tts_manager.cancel_event.is_set() else "response_ready")
                 set_vision_state(
-                    "response_ready",
+                    state_name,
                     text=original,
                     result=reply_str,
+                    error=err_detail if is_err else "",
                     request_id=request_id,
                     tts_error=tts_manager.last_error,
-                    hud_status="RESEARCH COMPLETE" if intent == "search" else "RESPONSE READY",
+                    hud_status=hud_st,
                 )
 
     except SystemExit:
@@ -2625,17 +2746,19 @@ def user_query_poller(requests_dir: Optional[str] = None, legacy_query_file: Opt
     req_dir = requests_dir or os.path.join(SCRIPT_DIR, "data", "requests")
     query_file = legacy_query_file or os.path.join(SCRIPT_DIR, "data", "user_query.json")
     os.makedirs(req_dir, exist_ok=True)
+    os.makedirs(RESPONSES_DIR, exist_ok=True)
     _ensure_hud_worker_started()
 
     # Ignore stale leftover files from prior sessions so backend restarts never replay old commands
     startup_ts = time.time()
-    for fname in os.listdir(req_dir):
-        if fname.endswith(".json"):
-            fpath = os.path.join(req_dir, fname)
-            try:
-                os.remove(fpath)
-            except Exception as e:
-                print(f"[HUD Poller] Could not clear stale request {fname}: {e}")
+    for dpath in (req_dir, RESPONSES_DIR):
+        for fname in os.listdir(dpath):
+            if fname.endswith(".json"):
+                fpath = os.path.join(dpath, fname)
+                try:
+                    os.remove(fpath)
+                except Exception as e:
+                    print(f"[HUD Poller] Could not clear stale queue file {fname}: {e}")
     if os.path.isfile(query_file):
         try:
             with open(query_file, "r", encoding="utf-8") as f:

@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import time
+from typing import Optional
 import urllib.request
 
 if sys.platform == "win32":
@@ -920,10 +921,11 @@ def press(name):
 
 DATA_USER_QUERY = os.path.join(SCRIPT_DIR, "data", "user_query.json")
 DATA_REQUESTS_DIR = os.path.join(SCRIPT_DIR, "data", "requests")
+DATA_RESPONSES_DIR = os.path.join(SCRIPT_DIR, "data", "responses")
 _QUERY_SEQ = 0
 
 _INPUT_STATE = {
-    "active": False,
+    "active": True,
     "text": "",
     "cursor_pos": 0,
     "sel_anchor": None,     # Optional[int] selection anchor
@@ -945,6 +947,7 @@ _INPUT_STATE = {
     "chat_history": [],     # list of (role, text, time)
     "last_recorded_reply": "",
     "last_recorded_req_id": "",
+    "seen_response_ids": [],
 }
 
 
@@ -1088,13 +1091,18 @@ def _clipboard_set(text: str) -> bool:
         return False
 
 
+def _hud_safe_text(s: str) -> str:
+    """Convert Unicode text to an OpenCV-safe ASCII display string without altering stored UTF-8 text."""
+    return "".join(ch if 32 <= ord(ch) <= 126 else "?" for ch in str(s or ""))
+
+
 def _paste_into_input() -> bool:
-    """Paste clipboard text into the HUD input bar cleanly at the cursor."""
+    """Paste clipboard text into the HUD input bar cleanly at the cursor, preserving Unicode."""
     clip = _clipboard_get()
     if not clip:
         return False
     cleaned = clip.replace("\r\n", "\n").replace("\r", "\n")
-    cleaned = "".join(ch for ch in cleaned if ch == "\n" or (32 <= ord(ch) <= 126))
+    cleaned = "".join(ch for ch in cleaned if ch == "\n" or (ord(ch) >= 32 and ch.isprintable()))
     if not cleaned:
         return False
     _insert_text_at_cursor(cleaned)
@@ -1164,7 +1172,7 @@ def _handle_input_key(key_ex: int, is_shift: bool = False) -> str:
             _INPUT_STATE["clip_feedback"] = ("CUT", time.time())
     elif k == 22:  # Ctrl+V -> Paste
         _paste_into_input()
-    elif k == 13:  # Enter
+    elif k in (10, 13):  # Enter / Numpad Enter
         if is_shift:
             _insert_text_at_cursor("\n")
         else:
@@ -1180,6 +1188,10 @@ def _handle_input_key(key_ex: int, is_shift: bool = False) -> str:
         return "exit"
     elif 32 <= k <= 126:
         _insert_text_at_cursor(chr(k))
+    elif 128 <= key_ex <= 0x10FFFF and (key_ex & 0xFFFF) != 0 and not (65360 <= key_ex <= 65535):
+        ch = chr(key_ex)
+        if ch.isprintable():
+            _insert_text_at_cursor(ch)
     return ""
 
 
@@ -1196,19 +1208,24 @@ def _atomic_write_json(path: str, payload: dict):
 
 
 def dispatch_hud_action(action_code: str):
-    """Publish a HUD action command (e.g. __ACTIVATE_VOICE__, __STOP__) to the unified pipeline."""
+    """Publish a HUD action command (e.g. __ACTIVATE_VOICE__, __STOP__) atomically to the unified queue."""
     global _QUERY_SEQ
     _QUERY_SEQ += 1
+    qid = f"{int(time.time() * 1000)}_{os.getpid()}_{_QUERY_SEQ:06d}_{action_code}"
     payload = {
-        "query_id": f"{int(time.time() * 1000)}_{os.getpid()}_{_QUERY_SEQ:06d}_{action_code}",
+        "query_id": qid,
         "text": action_code,
         "input_method": "button",
         "timestamp": time.time()
     }
+    req_path = os.path.join(DATA_REQUESTS_DIR, f"{qid}.json")
     try:
-        _atomic_write_json(DATA_USER_QUERY, payload)
+        _atomic_write_json(req_path, payload)
     except Exception as e:
-        print("[Interface] Action dispatch error:", e)
+        try:
+            _atomic_write_json(DATA_USER_QUERY, payload)
+        except Exception as e2:
+            print("[Interface] Action dispatch error:", e, e2)
 
 
 def submit_text_input(query_text: str):
@@ -1216,6 +1233,7 @@ def submit_text_input(query_text: str):
     global _QUERY_SEQ
     q = query_text.strip()
     if not q:
+        _INPUT_STATE["clip_feedback"] = ("EMPTY", time.time())
         return
     _QUERY_SEQ += 1
     qid = f"{int(time.time() * 1000)}_{os.getpid()}_{_QUERY_SEQ:06d}"
@@ -1234,11 +1252,66 @@ def submit_text_input(query_text: str):
         _INPUT_STATE["text"] = ""
         _INPUT_STATE["cursor_pos"] = 0
         _clear_selection()
+        _INPUT_STATE["clip_feedback"] = ("SENT", time.time())
     except Exception as e:
         print("[Interface] Query dispatch error:", e)
         _INPUT_STATE["chat_history"].append(("ERROR", f"Failed to send query: {e}", time.time()))
         if len(_INPUT_STATE["chat_history"]) > 6:
             _INPUT_STATE["chat_history"].pop(0)
+
+
+def poll_hud_responses(responses_dir: Optional[str] = None, now: Optional[float] = None) -> int:
+    """
+    Consume all queued per-request response files in data/responses/ in chronological order
+    so rapid sequential completions never lose intermediate HUD replies.
+    Returns number of new replies appended to chat_history.
+    """
+    rdir = responses_dir or DATA_RESPONSES_DIR
+    if not os.path.isdir(rdir):
+        return 0
+    ts_now = now if now is not None else time.time()
+    added = 0
+    try:
+        files = sorted(f for f in os.listdir(rdir) if f.endswith(".json"))
+    except Exception:
+        return 0
+
+    seen_ids = _INPUT_STATE.setdefault("seen_response_ids", [])
+    for fname in files:
+        fpath = os.path.join(rdir, fname)
+        data = None
+        try:
+            with open(fpath, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception as e:
+            print("[Interface] Response read error:", e)
+        try:
+            os.remove(fpath)
+        except Exception:
+            pass
+
+        if not isinstance(data, dict):
+            continue
+        reply_txt = str(data.get("result") or "").strip()
+        req_id = str(data.get("request_id") or "")
+        st = str(data.get("state") or "").lower()
+        if not reply_txt:
+            continue
+        if req_id and req_id in seen_ids:
+            continue
+
+        if req_id:
+            seen_ids.append(req_id)
+            if len(seen_ids) > 128:
+                seen_ids.pop(0)
+            _INPUT_STATE["last_recorded_req_id"] = req_id
+        _INPUT_STATE["last_recorded_reply"] = reply_txt
+        role_label = "ERROR" if st == "error" else "VISION"
+        _INPUT_STATE["chat_history"].append((role_label, reply_txt, ts_now))
+        if len(_INPUT_STATE["chat_history"]) > 12:
+            _INPUT_STATE["chat_history"].pop(0)
+        added += 1
+    return added
 
 
 def _wrap_text_lines(text: str, max_px: int, font, font_scale: float, thickness: int = 1) -> list:
@@ -1322,7 +1395,7 @@ def draw_chat_history_overlay(img, W, H, K):
                 cv2.putText(img, prefix, (x0 + pad_x, curr_y),
                             cv2.FONT_HERSHEY_SIMPLEX, fs, col(role_col, 0.95), 1, cv2.LINE_AA)
             l_col = col(C_BRIGHT, 0.95) if (line.startswith("Sources:") or line.startswith("[1]") or line.startswith("[2]") or line.startswith("[3]")) else base_text_col
-            cv2.putText(img, line, (x0 + pad_x + pw, curr_y),
+            cv2.putText(img, _hud_safe_text(line), (x0 + pad_x + pw, curr_y),
                         cv2.FONT_HERSHEY_SIMPLEX, fs, l_col, 1, cv2.LINE_AA)
             curr_y += line_h
 
@@ -1620,7 +1693,7 @@ def draw_holographic_input_bar(img, W, H, K, now):
                     sel_w = cv2.getTextSize(disp[s0 - (ls + disp_start):s1 - (ls + disp_start)], cv2.FONT_HERSHEY_SIMPLEX, fs, 1)[0][0]
                     cv2.rectangle(img, (text_x + pre_w, curr_y - int(14 * K)), (text_x + pre_w + sel_w, curr_y + int(4 * K)), (65, 95, 145), -1)
 
-            cv2.putText(img, disp, (text_x, curr_y),
+            cv2.putText(img, _hud_safe_text(disp), (text_x, curr_y),
                         cv2.FONT_HERSHEY_SIMPLEX, fs, col(C_WHITE, 1.0), 1, cv2.LINE_AA)
 
             # Blinking Neon Cursor at actual cursor_pos
@@ -1955,14 +2028,16 @@ def main():
             draw_camera_pip(img, telemetry.preview_frame, K, telemetry=telemetry)
         draw_system_telemetry_panel(img, K, telemetry=telemetry)
 
-        # Synchronize conversation dialogue into chat history overlay
+        # Synchronize conversation dialogue from durable response queue + latest-state fallback
+        poll_hud_responses(now=now)
         st_info = get_vision_state_info()
         cur_reply = st_info.get("result", "").strip()
         cur_req_id = str(st_info.get("request_id", "") or "")
         cur_state = str(st_info.get("state", "")).lower()
+        seen_ids = _INPUT_STATE.setdefault("seen_response_ids", [])
         is_new_reply = bool(
             cur_reply and (
-                (cur_req_id and cur_req_id != _INPUT_STATE["last_recorded_req_id"])
+                (cur_req_id and cur_req_id != _INPUT_STATE["last_recorded_req_id"] and cur_req_id not in seen_ids)
                 or (not cur_req_id and cur_reply != _INPUT_STATE["last_recorded_reply"])
             )
         )
@@ -1970,9 +2045,12 @@ def main():
             _INPUT_STATE["last_recorded_reply"] = cur_reply
             if cur_req_id:
                 _INPUT_STATE["last_recorded_req_id"] = cur_req_id
+                seen_ids.append(cur_req_id)
+                if len(seen_ids) > 128:
+                    seen_ids.pop(0)
             role_label = "ERROR" if cur_state == "error" else "VISION"
             _INPUT_STATE["chat_history"].append((role_label, cur_reply, now))
-            if len(_INPUT_STATE["chat_history"]) > 6:
+            if len(_INPUT_STATE["chat_history"]) > 12:
                 _INPUT_STATE["chat_history"].pop(0)
 
         # Render chat history and holographic input bar
@@ -2005,7 +2083,7 @@ def main():
         else:
             if k == ord("/"):
                 _INPUT_STATE["active"] = True
-            elif k in (27, ord("q")):
+            elif k == 27:
                 dispatch_hud_action("__EXIT_VISION__")
                 break
             elif k in (ord("c"), ord("C")):

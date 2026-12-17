@@ -19,7 +19,7 @@ VISION 1.2 is an advanced AI Voice Assistant featuring an animated 3D holographi
   - **Sub-Millisecond Barge-In (< 1.5ms):** Saying *"Stop"*, *"Stop speaking"*, *"Be quiet"*, *"Shut up"*, *"That's enough"*, *"Cancel"*, *"Pause"*, *"Ruk jao"*, or pressing **Esc**/**Space** instantly stops audio playback, breaks Ollama token generation, discards queued sentences, plays a sci-fi acknowledgment cue, and immediately returns to listening mode!
 - **Always-Active Background Operation:**
   - Automatic startup with Windows (`VisionAI_Startup.vbs` in Startup folder or via `manage_startup.bat`).
-  - Silent background runner (`run_vision_silent.vbs`) running on `pythonw.exe` without opening any command prompt window.
+  - The **VISION AI** desktop icon uses `run_vision.ps1` to prepare `.venv`, report startup errors, and launch the app without a persistent terminal.
   - Single-instance protection via Windows Named Mutex, preventing multiple background instances from contending for the microphone.
 - **Continuous Background Double-Clap Activation:**
   - Low-latency streaming engine with Exponential Moving Average (EMA) ambient floor tracking.
@@ -67,34 +67,35 @@ VISION 1.2 is an advanced AI Voice Assistant featuring an animated 3D holographi
 
 ---
 
-## Quick Start (Automated)
+## Quick Start (Icon Launch)
 
-### 1. Setup Environment
-Simply double-click:
-```cmd
-setup_windows.bat
+### 1. Install the prerequisites
+
+- Install Python 3.10–3.13 for Windows and enable the Python Launcher (`py`).
+- Install [Ollama for Windows](https://ollama.com/download/windows), then open PowerShell and run `ollama pull llama3.2:1b`.
+
+### 2. Create the Vision icon once
+
+In File Explorer, open the project folder. In its address bar, type `powershell` and press Enter. Then run:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\create_shortcut.ps1
 ```
-This automatically creates the `.venv` virtual environment and installs all Windows-compatible dependencies.
 
-### 2. Install Ollama & Pull the AI Model
+This creates **VISION AI** on the Windows Desktop and in the project folder. The shortcut points to `run_vision.ps1`; it creates or updates `.venv`, installs dependencies when needed, and starts the application. After this one-time shortcut setup, launch Vision by double-clicking the **VISION AI** icon. You do not need to open a launcher batch file.
+
+On first launch, keep the PowerShell setup window open while dependencies install. The window closes after Vision starts. If startup fails, the launcher shows the error and records details under `data\logs\launcher.log`; Python output is saved to `data\logs\vision.stderr.log` and `vision.stdout.log`.
+
+### 3. Ollama and the AI model
+
 If Ollama is not already running:
-1. Download Ollama from [https://ollama.com/download/windows](https://ollama.com/download/windows) and run the installer.
-2. In Command Prompt or PowerShell, pull the recommended lightweight model:
+1. In Command Prompt or PowerShell, pull the recommended lightweight model:
    ```cmd
    ollama pull llama3.2:1b
    ```
-3. Ensure Ollama service is running (`ollama serve` or Ollama system tray app).
+2. Ensure the Ollama service is running (the Ollama system tray app normally starts it).
 
-### 3. Launch Vision
-Double-click:
-```cmd
-run_vision.bat
-```
-Or run from your terminal:
-```cmd
-.venv\Scripts\activate
-python vision.py
-```
+For troubleshooting, you can still run `run_vision.ps1` directly from PowerShell. `setup_windows.bat` and `run_vision.bat` remain available as manual/diagnostic tools; normal icon launch does not depend on them.
 
 ---
 

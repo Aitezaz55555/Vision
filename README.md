@@ -18,7 +18,7 @@ Vision stays blue while idle, transitions to glowing red while speaking, and pro
 - **Intelligent Windows 11 Automation:**
   - Launch, switch, and close applications (Chrome, VS Code, Notepad, Calculator, Explorer, etc.).
   - Windows volume control, battery monitoring, screenshots, and webcam capture.
-  - USB drive portability and background startup automation (`run_vision_silent.vbs`, `manage_startup.bat`).
+  - One-click Windows desktop icon that prepares the Python environment and starts Vision (`run_vision.ps1`).
 - **Conversational AI & Interruption:**
   - Powered by local Ollama LLMs (`llama3`, `deepseek-r1`, `mistral`) with zero cloud lock-in.
   - Instant voice barge-in / interruption: speak or double-clap while Vision is talking to immediately halt speech and issue a new command.
