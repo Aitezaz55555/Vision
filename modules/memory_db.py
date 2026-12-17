@@ -36,7 +36,7 @@ VALID_CATEGORIES = {"personal", "preference", "project", "learning", "note"}
 
 # Sensitive word-boundary keywords & patterns that must never be stored in persistent memory
 SENSITIVE_WORD_RE = re.compile(
-    r"\b(?:password|passwd|pwd|pin|api_key|apikey|secret_key|auth_token|bearer|private_key|credentials|credit_card|cvv)\b",
+    r"(?<![A-Za-z0-9])(?:password|passwd|pwd|pin|api[-_]?key|apikey|secret[-_]?key|auth[-_]?token|bearer|private[-_]?key|credentials|credit[-_]?card|cvv)(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 
@@ -179,7 +179,11 @@ def save_memory_detailed(
         print("[Memory] Blocked attempt to persist sensitive credentials or tokens.")
         return False, "blocked"
 
-    category = category.strip().lower()
+    category = str(category or "").strip().lower()
+    if category not in VALID_CATEGORIES:
+        print(f"[Memory] Rejected unsupported memory category: {category or '(empty)'}")
+        return False, "error"
+
     key = re.sub(r"[^a-z0-9_]+", "_", key.strip().lower()).strip("_") or "item"
     value = value.strip()
     details = details.strip()

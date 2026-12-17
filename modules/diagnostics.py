@@ -172,7 +172,10 @@ def run_diagnostics(check_hardware: bool = False) -> Dict[str, Any]:
     db_ok = False
     if db_path.is_file():
         try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            # Build a proper file URI so spaces, #, and other URI-sensitive
+            # characters in Windows user/profile paths do not break SQLite.
+            db_uri = db_path.resolve().as_uri() + "?mode=ro"
+            conn = sqlite3.connect(db_uri, uri=True, timeout=2.0)
             chk = conn.execute("PRAGMA integrity_check;").fetchone()
             db_ok = bool(chk and chk[0] == "ok")
             conn.close()

@@ -52,10 +52,16 @@ class TestPermanentMemory(unittest.TestCase):
         self.assertTrue(is_sensitive("password: mysecretpassword"))
         self.assertTrue(is_sensitive("api_key = abcdef1234567890"))
         self.assertTrue(is_sensitive("bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"))
+        self.assertTrue(is_sensitive("my_password"))
+        self.assertTrue(is_sensitive("secret_key"))
         # Attempting to save sensitive data must return False
-        saved = save_memory("credentials", "my_password", "topsecret123")
+        saved = save_memory("personal", "my_password", "topsecret123")
         self.assertFalse(saved)
-        self.assertIsNone(get_memory("my_password", "credentials"))
+        self.assertIsNone(get_memory("my_password", "personal"))
+
+        # Unsupported categories must not create unstructured records.
+        invalid_category = save_memory("credentials", "test_key", "ordinary text")
+        self.assertFalse(invalid_category)
 
     def test_context_prompt_injection(self):
         save_memory("personal", "test_name", "Danish")
